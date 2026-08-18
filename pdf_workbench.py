@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import sys
 import tempfile
 import traceback
@@ -19,6 +21,13 @@ PAGE_RENDER_CACHE_LIMIT = 8
 PAGE_PREFETCH_RADIUS = 1
 THUMBNAIL_CACHE_LIMIT = 96
 THUMBNAIL_BATCH_SIZE = 8
+ZOOM_MIN = 0.25
+ZOOM_MAX = 5.0
+MAX_RECENT_FILES = 10
+MAX_FILE_STATES = 40
+MAX_UNDO_STEPS = 10
+MAX_UNDO_TOTAL_BYTES = 256 * 1024 * 1024
+WHEEL_FLIP_COOLDOWN_MS = 350
 
 
 @dataclass
@@ -64,6 +73,60 @@ def fitz_rect_to_tuple(rect: fitz.Rect) -> tuple[float, float, float, float]:
 def resource_path(relative_path: str) -> str:
     base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
+
+
+def settings_file_path() -> str:
+    base = os.environ.get("PDF_WORKBENCH_SETTINGS_DIR")
+    if not base:
+        base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "PDF Workbench")
+    return os.path.join(base, "settings.json")
+
+
+def read_json_settings(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_json_settings(path: str, data: dict) -> None:
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".settings-", suffix=".json", dir=directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(temp_path, path)
+    except OSError:
+        pass
+
+
+def clamp_zoom(value: float) -> float:
+    return max(ZOOM_MIN, min(ZOOM_MAX, value))
+
+
+def parse_page_ranges(spec: str, page_count: int) -> list[int]:
+    pages: list[int] = []
+    for part in spec.replace(" ", "").split(","):
+        if not part:
+            continue
+        first, dash, last = part.partition("-")
+        try:
+            start = int(first)
+            end = int(last) if dash else start
+        except ValueError:
+            raise ValueError(f"Could not read '{part}'. Use page numbers like 3 or 2-5.") from None
+        if min(start, end) < 1 or max(start, end) > page_count:
+            raise ValueError(f"Pages must be between 1 and {page_count}.")
+        if end >= start:
+            pages.extend(range(start - 1, end))
+        else:
+            pages.extend(range(start - 1, end - 2, -1))
+    if not pages:
+        raise ValueError("No pages were given.")
+    return pages
 
 
 def int_to_rgb(color: int | None) -> tuple[float, float, float]:
@@ -160,7 +223,8 @@ class PDFWorkbench:
         self.root = root
         self.root.title(APP_NAME)
         self._set_window_icon()
-        self.root.geometry("1320x860")
+        self.settings = read_json_settings(settings_file_path())
+        self.root.geometry(self._sanitized_geometry(self.settings.get("geometry")) or "1320x860")
         self.root.minsize(980, 680)
 
         self.doc: fitz.Document | None = None
@@ -168,9 +232,11 @@ class PDFWorkbench:
         self.current_page = 0
         self.zoom = 1.25
         self.dirty = False
-        self.last_open_dir = os.path.expanduser("~")
+        saved_dir = self.settings.get("last_open_dir")
+        self.last_open_dir = saved_dir if isinstance(saved_dir, str) and os.path.isdir(saved_dir) else os.path.expanduser("~")
 
-        self.active_color = "#f6c343"
+        saved_color = self.settings.get("active_color")
+        self.active_color = saved_color if isinstance(saved_color, str) and saved_color.startswith("#") else "#f6c343"
         self.stroke_width = tk.DoubleVar(value=2.0)
         self.font_size = tk.DoubleVar(value=12.0)
         self.search_text = tk.StringVar()
@@ -203,17 +269,48 @@ class PDFWorkbench:
         self.text_editor_controls: ttk.Frame | None = None
         self.text_editor_controls_window: int | None = None
         self.text_editor_target: TextEditTarget | None = None
-        self.left_panel_visible = True
-        self.right_panel_visible = True
+        self.left_panel_visible = self.settings.get("left_panel_visible", True) is not False
+        self.right_panel_visible = self.settings.get("right_panel_visible", True) is not False
+        self.recent_files: list[str] = [p for p in self.settings.get("recent_files", []) if isinstance(p, str)][:MAX_RECENT_FILES]
+        raw_states = self.settings.get("file_states")
+        self.file_states: dict[str, dict] = (
+            {key: value for key, value in raw_states.items() if isinstance(value, dict)} if isinstance(raw_states, dict) else {}
+        )
+        self.undo_stack: list[bytes] = []
+        self.redo_stack: list[bytes] = []
+        self.last_wheel_flip_time = 0
 
         self._build_styles()
         self._build_menu()
         self._build_ui()
         self._bind_shortcuts()
+        self._apply_saved_panel_visibility()
         self._update_actions()
 
         if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
-            self.open_path(sys.argv[1])
+            self.root.after(150, lambda: self.open_path(sys.argv[1]))
+
+    def _sanitized_geometry(self, geometry) -> str | None:
+        if not isinstance(geometry, str):
+            return None
+        match = re.fullmatch(r"(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?", geometry)
+        if match is None:
+            return None
+        width, height = int(match.group(1)), int(match.group(2))
+        if width < 700 or height < 480:
+            return None
+        if match.group(3) is None:
+            return geometry
+        x, y = int(match.group(3)), int(match.group(4))
+        if x < -40 or y < -40 or x > self.root.winfo_screenwidth() - 160 or y > self.root.winfo_screenheight() - 160:
+            return f"{width}x{height}"
+        return geometry
+
+    def _apply_saved_panel_visibility(self) -> None:
+        if not self.left_panel_visible:
+            self.main_pane.forget(self.left_panel)
+        if not self.right_panel_visible:
+            self.main_pane.forget(self.right_panel)
 
     def _set_window_icon(self) -> None:
         icon_path = resource_path(APP_ICON_RELATIVE_PATH)
@@ -243,15 +340,20 @@ class PDFWorkbench:
 
         file_menu = tk.Menu(menu, tearoff=False)
         file_menu.add_command(label="Open...", accelerator="Ctrl+O", command=self.open_file)
+        self.recent_menu = tk.Menu(file_menu, tearoff=False)
+        file_menu.add_cascade(label="Open Recent", menu=self.recent_menu)
         file_menu.add_command(label="Save", accelerator="Ctrl+S", command=self.save_file)
         file_menu.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.save_file_as)
         file_menu.add_separator()
-        file_menu.add_command(label="Extract Current Page...", command=self.extract_current_page)
+        file_menu.add_command(label="Extract Pages...", command=self.extract_pages)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
         menu.add_cascade(label="File", menu=file_menu)
 
         edit_menu = tk.Menu(menu, tearoff=False)
+        edit_menu.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo)
+        edit_menu.add_command(label="Redo", accelerator="Ctrl+Y", command=self.redo)
+        edit_menu.add_separator()
         edit_menu.add_command(label="Copy Current Page Text", command=self.copy_page_text)
         edit_menu.add_command(label="Find", accelerator="Ctrl+F", command=self.focus_search)
         edit_menu.add_separator()
@@ -263,6 +365,8 @@ class PDFWorkbench:
         view_menu.add_command(label="Zoom In", accelerator="Ctrl++", command=self.zoom_in)
         view_menu.add_command(label="Zoom Out", accelerator="Ctrl+-", command=self.zoom_out)
         view_menu.add_command(label="Fit Width", accelerator="Ctrl+0", command=self.fit_width)
+        view_menu.add_command(label="Fit Page", accelerator="Ctrl+2", command=self.fit_page)
+        view_menu.add_command(label="Actual Size", accelerator="Ctrl+1", command=lambda: self.set_zoom(1.0))
         view_menu.add_separator()
         view_menu.add_checkbutton(label="Two Page Book View", variable=self.view_mode, onvalue="spread", offvalue="single", command=self.set_view_mode_from_menu)
         view_menu.add_command(label="Show / Hide Thumbnails", command=self.toggle_thumbnails_panel)
@@ -270,11 +374,15 @@ class PDFWorkbench:
         view_menu.add_separator()
         view_menu.add_command(label="Previous Page", accelerator="Page Up", command=self.previous_page)
         view_menu.add_command(label="Next Page", accelerator="Page Down", command=self.next_page)
+        view_menu.add_command(label="First Page", accelerator="Home", command=lambda: self.go_to_page(0))
+        view_menu.add_command(label="Last Page", accelerator="End", command=self.go_to_last_page)
         menu.add_cascade(label="View", menu=view_menu)
 
         page_menu = tk.Menu(menu, tearoff=False)
         page_menu.add_command(label="Rotate Left", command=lambda: self.rotate_page(-90))
         page_menu.add_command(label="Rotate Right", command=lambda: self.rotate_page(90))
+        page_menu.add_command(label="Rotate All Pages Left", command=lambda: self.rotate_all_pages(-90))
+        page_menu.add_command(label="Rotate All Pages Right", command=lambda: self.rotate_all_pages(90))
         page_menu.add_command(label="Move Page Up", command=lambda: self.move_page(-1))
         page_menu.add_command(label="Move Page Down", command=lambda: self.move_page(1))
         page_menu.add_command(label="Duplicate Page", command=self.duplicate_page)
@@ -285,7 +393,8 @@ class PDFWorkbench:
 
         tools_menu = tk.Menu(menu, tearoff=False)
         for label, tool in [
-            ("Pan / Select", "pan"),
+            ("Pan / Scroll", "pan"),
+            ("Select Text", "select_text"),
             ("Edit Existing Text", "edit_text"),
             ("Highlight", "highlight"),
             ("Text Box", "text"),
@@ -298,6 +407,7 @@ class PDFWorkbench:
         tools_menu.add_separator()
         tools_menu.add_command(label="Apply Redactions", command=self.apply_redactions)
         menu.add_cascade(label="Tools", menu=tools_menu)
+        self.rebuild_recent_menu()
 
     def _build_ui(self) -> None:
         toolbar = ttk.Frame(self.root, style="Toolbar.TFrame")
@@ -305,12 +415,15 @@ class PDFWorkbench:
 
         self._toolbar_button(toolbar, "Open", self.open_file).pack(side=tk.LEFT, padx=(8, 3), pady=6)
         self._toolbar_button(toolbar, "Save", self.save_file).pack(side=tk.LEFT, padx=3, pady=6)
+        self._toolbar_button(toolbar, "Undo", self.undo).pack(side=tk.LEFT, padx=3, pady=6)
+        self._toolbar_button(toolbar, "Redo", self.redo).pack(side=tk.LEFT, padx=3, pady=6)
         self._toolbar_button(toolbar, "Pages", self.toggle_thumbnails_panel).pack(side=tk.LEFT, padx=3, pady=6)
         self._toolbar_button(toolbar, "Tools", self.toggle_tools_panel).pack(side=tk.LEFT, padx=3, pady=6)
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
 
         self._toolbar_button(toolbar, "<", self.previous_page, width=3).pack(side=tk.LEFT, padx=2, pady=6)
-        page_entry = ttk.Entry(toolbar, width=6, textvariable=self.page_text)
+        self.page_entry = ttk.Entry(toolbar, width=6, textvariable=self.page_text)
+        page_entry = self.page_entry
         page_entry.pack(side=tk.LEFT, padx=2, pady=6)
         page_entry.bind("<Return>", self.go_to_page_from_entry)
         self.page_count_label = ttk.Label(toolbar, text="/ 0")
@@ -337,12 +450,25 @@ class PDFWorkbench:
         main.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.main_pane = main
 
-        left = ttk.Frame(main, style="Side.TFrame", width=190)
+        left = ttk.Frame(main, style="Side.TFrame", width=208)
         self.left_panel = left
         left.pack_propagate(False)
-        ttk.Label(left, text="Pages", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=10, pady=(10, 4))
-        self.thumb_canvas = tk.Canvas(left, width=182, highlightthickness=0, background="#f7f8fa")
-        self.thumb_scroll = ttk.Scrollbar(left, orient=tk.VERTICAL, command=self.on_thumbnail_yview)
+        self.left_tabs = ttk.Notebook(left)
+        self.left_tabs.pack(fill=tk.BOTH, expand=True, padx=2, pady=(6, 2))
+        thumbs_tab = ttk.Frame(self.left_tabs, style="Side.TFrame")
+        outline_tab = ttk.Frame(self.left_tabs, style="Side.TFrame")
+        self.left_tabs.add(thumbs_tab, text="Pages")
+        self.left_tabs.add(outline_tab, text="Outline")
+
+        self.outline_tree = ttk.Treeview(outline_tab, show="tree", selectmode="browse")
+        outline_scroll = ttk.Scrollbar(outline_tab, orient=tk.VERTICAL, command=self.outline_tree.yview)
+        self.outline_tree.configure(yscrollcommand=outline_scroll.set)
+        self.outline_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        outline_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.outline_tree.bind("<<TreeviewSelect>>", self.on_outline_select)
+
+        self.thumb_canvas = tk.Canvas(thumbs_tab, width=182, highlightthickness=0, background="#f7f8fa")
+        self.thumb_scroll = ttk.Scrollbar(thumbs_tab, orient=tk.VERTICAL, command=self.on_thumbnail_yview)
         self.thumb_frame = ttk.Frame(self.thumb_canvas, style="Side.TFrame")
         self.thumb_frame.bind("<Configure>", self.on_thumbnail_frame_configure)
         self.thumb_canvas.bind("<Configure>", lambda _event: self.schedule_thumbnail_render())
@@ -377,12 +503,53 @@ class PDFWorkbench:
         status = ttk.Label(self.root, textvariable=self.status_text, style="Status.TLabel", anchor=tk.W)
         status.pack(side=tk.BOTTOM, fill=tk.X)
 
+        self.canvas.configure(takefocus=True)
         self.canvas.bind("<ButtonPress-1>", self.on_canvas_press)
         self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
         self.canvas.bind("<MouseWheel>", self.on_mousewheel)
         self.canvas.bind("<Button-4>", self.on_mousewheel)
         self.canvas.bind("<Button-5>", self.on_mousewheel)
+        self.canvas.bind("<Button-3>", self.on_canvas_context)
+        self.canvas.bind("<Up>", lambda _event: self._scroll_step(0, -2))
+        self.canvas.bind("<Down>", lambda _event: self._scroll_step(0, 2))
+        self.canvas.bind("<Left>", lambda _event: self._scroll_step(-2, 0))
+        self.canvas.bind("<Right>", lambda _event: self._scroll_step(2, 0))
+        self._build_context_menu()
+
+    def _build_context_menu(self) -> None:
+        menu = tk.Menu(self.canvas, tearoff=False)
+        menu.add_command(label="Copy Page Text", command=self.copy_page_text)
+        menu.add_separator()
+        menu.add_command(label="Rotate Left", command=lambda: self.rotate_page(-90))
+        menu.add_command(label="Rotate Right", command=lambda: self.rotate_page(90))
+        menu.add_command(label="Duplicate Page", command=self.duplicate_page)
+        menu.add_command(label="Delete Page", command=self.delete_page)
+        menu.add_separator()
+        menu.add_command(label="Fit Width", command=self.fit_width)
+        menu.add_command(label="Fit Page", command=self.fit_page)
+        self.canvas_menu = menu
+
+    def on_canvas_context(self, event) -> None:
+        if self.doc is None:
+            return
+        location = self.event_to_page_location(event)
+        if location is not None and location[0] != self.current_page:
+            self.current_page = location[0]
+            self._update_actions()
+            self.update_thumbnail_selection()
+        try:
+            self.canvas_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.canvas_menu.grab_release()
+
+    def _scroll_step(self, dx: int, dy: int) -> None:
+        if self.doc is None:
+            return
+        if dx:
+            self.canvas.xview_scroll(dx, "units")
+        if dy:
+            self.canvas.yview_scroll(dy, "units")
 
     def _build_tools_panel(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text="Tools", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 6))
@@ -391,6 +558,7 @@ class PDFWorkbench:
         tool_grid.pack(fill=tk.X, padx=10)
         tools = [
             ("Pan", "pan"),
+            ("Select Text", "select_text"),
             ("Edit Text", "edit_text"),
             ("Highlight", "highlight"),
             ("Text", "text"),
@@ -428,15 +596,16 @@ class PDFWorkbench:
         ttk.Button(page_frame, text="Move Down", command=lambda: self.move_page(1)).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
         ttk.Button(page_frame, text="Duplicate", command=self.duplicate_page).grid(row=2, column=0, sticky="ew", padx=4, pady=4)
         ttk.Button(page_frame, text="Insert PDF", command=self.insert_pdf_pages).grid(row=2, column=1, sticky="ew", padx=4, pady=4)
-        ttk.Button(page_frame, text="Extract Page", command=self.extract_current_page).grid(row=3, column=0, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Extract...", command=self.extract_pages).grid(row=3, column=0, sticky="ew", padx=4, pady=4)
         ttk.Button(page_frame, text="Delete Page", command=self.delete_page, style="Danger.TButton").grid(row=3, column=1, sticky="ew", padx=4, pady=4)
         ttk.Button(page_frame, text="Apply Redactions", command=self.apply_redactions, style="Danger.TButton").grid(row=4, column=0, columnspan=2, sticky="ew", padx=4, pady=(8, 6))
         page_frame.columnconfigure(0, weight=1)
         page_frame.columnconfigure(1, weight=1)
 
         help_text = (
-            "Drag on the page for highlight, ink, box, or redaction. "
-            "Click Edit Text on existing PDF text to change it in place. Redactions are only permanent after Apply Redactions."
+            "Drag on the page for select text, highlight, ink, box, or redaction. "
+            "Click Edit Text on existing PDF text to change it in place. "
+            "Redactions are only permanent after Apply Redactions. Ctrl+Z undoes document changes."
         )
         ttk.Label(parent, text=help_text, wraplength=225, justify=tk.LEFT).pack(fill=tk.X, padx=12, pady=(4, 10))
 
@@ -489,12 +658,94 @@ class PDFWorkbench:
         self.root.bind("<Control-S>", lambda _event: self.save_file_as())
         self.root.bind("<Control-e>", lambda _event: self.set_tool("edit_text"))
         self.root.bind("<Control-f>", lambda _event: self.focus_search())
+        self.root.bind("<Control-g>", lambda _event: self.focus_page_entry())
+        self.root.bind("<Control-z>", lambda _event: None if self._typing_focus() else self.undo())
+        self.root.bind("<Control-y>", lambda _event: None if self._typing_focus() else self.redo())
+        self.root.bind("<Control-Z>", lambda _event: None if self._typing_focus() else self.redo())
         self.root.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.root.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.root.bind("<Control-minus>", lambda _event: self.zoom_out())
         self.root.bind("<Control-0>", lambda _event: self.fit_width())
+        self.root.bind("<Control-Key-1>", lambda _event: self.set_zoom(1.0))
+        self.root.bind("<Control-Key-2>", lambda _event: self.fit_page())
+        self.root.bind("<F3>", lambda _event: self.find_next())
+        self.root.bind("<Shift-F3>", lambda _event: self.find_previous())
+        self.root.bind("<Escape>", self.on_escape)
+        self.root.bind("<Home>", lambda _event: None if self._keyboard_nav_blocked() else self.go_to_page(0))
+        self.root.bind("<End>", lambda _event: None if self._keyboard_nav_blocked() else self.go_to_last_page())
+        self.root.bind("<space>", self.on_space)
+        self.root.bind("<Shift-space>", lambda event: self.on_space(event, reverse=True))
         self.root.bind_all("<Prior>", lambda _event: self.previous_page())
         self.root.bind_all("<Next>", lambda _event: self.next_page())
+
+    def _typing_focus(self) -> bool:
+        try:
+            widget = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            return True
+        return isinstance(widget, (tk.Entry, tk.Text, tk.Spinbox, tk.Listbox))
+
+    def _keyboard_nav_blocked(self) -> bool:
+        if self._typing_focus():
+            return True
+        try:
+            widget = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            return True
+        if widget is None:
+            return False
+        try:
+            widget_class = widget.winfo_class()
+        except tk.TclError:
+            return True
+        return widget_class in {
+            "TButton",
+            "TRadiobutton",
+            "TCheckbutton",
+            "TNotebook",
+            "Treeview",
+            "Button",
+            "Radiobutton",
+            "Checkbutton",
+        }
+
+    def focus_page_entry(self) -> None:
+        self.page_entry.focus_set()
+        self.page_entry.select_range(0, tk.END)
+
+    def on_space(self, _event=None, reverse: bool = False) -> None:
+        if self.doc is None or self._keyboard_nav_blocked():
+            return
+        top, bottom = self.canvas.yview()
+        if reverse:
+            if top <= 0.001:
+                if self.current_page > 0:
+                    self.previous_page()
+                    self.canvas.yview_moveto(1.0)
+            else:
+                self.canvas.yview_scroll(-1, "pages")
+        else:
+            if bottom >= 0.999:
+                if self.current_page < self.doc.page_count - 1:
+                    self.next_page()
+            else:
+                self.canvas.yview_scroll(1, "pages")
+
+    def on_escape(self, _event=None) -> None:
+        if self.text_editor is not None:
+            self.cancel_wysiwyg_text_edit()
+            return
+        if self.draw.temp_item is not None or self.draw.points:
+            self.cleanup_temp_drawings()
+            return
+        if self.search_hits or self.search_query_cache:
+            self.clear_search_results()
+            self.canvas.delete("search")
+            self.set_status("Cleared search results.")
+
+    def go_to_last_page(self) -> None:
+        if self.doc is not None:
+            self.go_to_page(self.doc.page_count - 1)
 
     def _require_doc(self) -> bool:
         if self.doc is None:
@@ -596,21 +847,36 @@ class PDFWorkbench:
             doc = fitz.open(path)
             if doc.needs_pass:
                 password = simpledialog.askstring("Password Required", "Enter the PDF password:", show="*", parent=self.root)
-                if not password or not doc.authenticate(password):
+                if password is None:
+                    doc.close()
+                    return
+                if not doc.authenticate(password):
                     doc.close()
                     messagebox.showerror("Open Failed", "The password was not accepted.", parent=self.root)
                     return
             if self.doc is not None:
+                self.remember_file_state()
                 self.doc.close()
             self.doc = doc
-            self.path = path
-            self.last_open_dir = os.path.dirname(path)
+            self.path = os.path.abspath(path)
+            self.last_open_dir = os.path.dirname(self.path)
             self.current_page = 0
             self.dirty = False
+            self.undo_stack.clear()
+            self.redo_stack.clear()
             self.reset_render_caches()
             self.clear_search_results()
-            self.render_page()
+            self.root.update_idletasks()
+            if self.apply_file_state():
+                self.render_page()
+            else:
+                self.fit_width()
+            self.canvas.yview_moveto(0.0)
+            self.canvas.xview_moveto(0.0)
             self.render_thumbnails()
+            self.populate_outline()
+            self.add_recent_file(self.path)
+            self.save_settings()
             self.set_status(f"Opened {os.path.basename(path)}.")
         except Exception as exc:
             messagebox.showerror("Open Failed", f"Could not open the PDF.\n\n{exc}", parent=self.root)
@@ -682,9 +948,159 @@ class PDFWorkbench:
         self.destroy_text_editor()
         self.cancel_page_prefetch_job()
         self.cancel_thumbnail_job()
+        self.save_settings()
         if self.doc is not None:
             self.doc.close()
         self.root.destroy()
+
+    def _file_state_key(self, path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def remember_file_state(self) -> None:
+        if self.doc is None or not self.path:
+            return
+        key = self._file_state_key(self.path)
+        self.file_states.pop(key, None)
+        self.file_states[key] = {
+            "page": self.current_page,
+            "zoom": round(self.zoom, 4),
+            "view": self.view_mode.get(),
+        }
+        while len(self.file_states) > MAX_FILE_STATES:
+            self.file_states.pop(next(iter(self.file_states)))
+
+    def apply_file_state(self) -> bool:
+        if self.doc is None or not self.path:
+            return False
+        state = self.file_states.get(self._file_state_key(self.path))
+        if not isinstance(state, dict):
+            return False
+        try:
+            self.current_page = max(0, min(int(state.get("page", 0)), self.doc.page_count - 1))
+            self.zoom = clamp_zoom(float(state.get("zoom", self.zoom)))
+        except (TypeError, ValueError):
+            return False
+        if state.get("view") in ("single", "spread"):
+            self.view_mode.set(state["view"])
+        return True
+
+    def save_settings(self) -> None:
+        self.remember_file_state()
+        write_json_settings(
+            settings_file_path(),
+            {
+                "geometry": self.root.geometry(),
+                "last_open_dir": self.last_open_dir,
+                "active_color": self.active_color,
+                "left_panel_visible": self.left_panel_visible,
+                "right_panel_visible": self.right_panel_visible,
+                "recent_files": self.recent_files,
+                "file_states": self.file_states,
+            },
+        )
+
+    def add_recent_file(self, path: str) -> None:
+        path = os.path.abspath(path)
+        key = os.path.normcase(path)
+        self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != key]
+        self.recent_files.insert(0, path)
+        del self.recent_files[MAX_RECENT_FILES:]
+        self.rebuild_recent_menu()
+
+    def rebuild_recent_menu(self) -> None:
+        self.recent_menu.delete(0, tk.END)
+        if not self.recent_files:
+            self.recent_menu.add_command(label="(No recent files)", state=tk.DISABLED)
+            return
+        for index, path in enumerate(self.recent_files, start=1):
+            directory = os.path.dirname(path)
+            if len(directory) > 46:
+                directory = "…" + directory[-45:]
+            self.recent_menu.add_command(
+                label=f"{index}. {os.path.basename(path)}  ({directory})",
+                command=lambda p=path: self.open_recent(p),
+            )
+        self.recent_menu.add_separator()
+        self.recent_menu.add_command(label="Clear List", command=self.clear_recent_files)
+
+    def open_recent(self, path: str) -> None:
+        if not os.path.exists(path):
+            self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(path)]
+            self.rebuild_recent_menu()
+            self.set_status(f"File no longer exists: {os.path.basename(path)}.")
+            return
+        if not self.confirm_discard_changes():
+            return
+        self.open_path(path)
+
+    def clear_recent_files(self) -> None:
+        self.recent_files.clear()
+        self.rebuild_recent_menu()
+        self.save_settings()
+
+    def push_undo(self) -> bool:
+        if self.doc is None:
+            return False
+        try:
+            data = self.doc.tobytes()
+        except Exception:
+            self.undo_stack.clear()
+            self.redo_stack.clear()
+            return False
+        self.undo_stack.append(data)
+        self.redo_stack.clear()
+        self._trim_undo_stack()
+        return True
+
+    def discard_last_undo(self) -> None:
+        if self.undo_stack:
+            self.undo_stack.pop()
+
+    def _trim_undo_stack(self) -> None:
+        while len(self.undo_stack) > MAX_UNDO_STEPS:
+            self.undo_stack.pop(0)
+        while len(self.undo_stack) > 1 and sum(len(item) for item in self.undo_stack) > MAX_UNDO_TOTAL_BYTES:
+            self.undo_stack.pop(0)
+
+    def undo(self) -> None:
+        if self.doc is None or not self.undo_stack:
+            self.set_status("Nothing to undo.")
+            return
+        try:
+            current = self.doc.tobytes()
+        except Exception as exc:
+            self.set_status(f"Undo failed: {exc}")
+            return
+        self.redo_stack.append(current)
+        self._restore_snapshot(self.undo_stack.pop())
+        self.set_status("Undid the last document change.")
+
+    def redo(self) -> None:
+        if self.doc is None or not self.redo_stack:
+            self.set_status("Nothing to redo.")
+            return
+        try:
+            current = self.doc.tobytes()
+        except Exception as exc:
+            self.set_status(f"Redo failed: {exc}")
+            return
+        self.undo_stack.append(current)
+        self._restore_snapshot(self.redo_stack.pop())
+        self.set_status("Redid the last document change.")
+
+    def _restore_snapshot(self, data: bytes) -> None:
+        self.destroy_text_editor()
+        page_number = self.current_page
+        if self.doc is not None:
+            self.doc.close()
+        self.doc = fitz.open(stream=data, filetype="pdf")
+        self.current_page = max(0, min(page_number, self.doc.page_count - 1))
+        self.dirty = True
+        self.clear_search_results()
+        self.reset_render_caches()
+        self.render_page()
+        self.render_thumbnails()
+        self.populate_outline()
 
     def get_page_render(self, page_index: int, zoom: float) -> tuple[ImageTk.PhotoImage, int, int]:
         assert self.doc is not None
@@ -973,6 +1389,50 @@ class PDFWorkbench:
                 thumb.configure(highlightbackground=border)
         self.schedule_thumbnail_render()
 
+    def populate_outline(self) -> None:
+        tree = getattr(self, "outline_tree", None)
+        if tree is None:
+            return
+        tree.delete(*tree.get_children())
+        if self.doc is None:
+            return
+        try:
+            toc = self.doc.get_toc(simple=True)
+        except Exception:
+            toc = []
+        if not toc:
+            tree.insert("", tk.END, text="(No outline in this PDF)", values=(-1,))
+            return
+        parents: dict[int, str] = {0: ""}
+        for entry in toc:
+            try:
+                level, title, page = int(entry[0]), str(entry[1]), int(entry[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            parent = ""
+            for shallower in range(level - 1, -1, -1):
+                if shallower in parents:
+                    parent = parents[shallower]
+                    break
+            node = tree.insert(parent, tk.END, text=title.strip() or "(Untitled)", values=(page,), open=level < 2)
+            parents[level] = node
+            for deeper in [key for key in parents if key > level]:
+                parents.pop(deeper)
+
+    def on_outline_select(self, _event=None) -> None:
+        if self.doc is None:
+            return
+        selection = self.outline_tree.selection()
+        if not selection:
+            return
+        values = self.outline_tree.item(selection[0], "values")
+        try:
+            page = int(values[0]) if values else -1
+        except (TypeError, ValueError):
+            return
+        if page >= 1:
+            self.go_to_page(page - 1)
+
     def open_thumbnail_page(self, page_index: int) -> None:
         self.go_to_page(page_index)
         self.canvas.focus_set()
@@ -982,6 +1442,7 @@ class PDFWorkbench:
             return
         self.current_page = max(0, min(page_index, self.doc.page_count - 1))
         self.render_page()
+        self.canvas.yview_moveto(0.0)
         self.update_thumbnail_selection()
 
     def go_to_page_from_entry(self, _event=None) -> None:
@@ -1018,34 +1479,88 @@ class PDFWorkbench:
             self.go_to_page(self.current_page + 1)
 
     def zoom_in(self) -> None:
-        if self.doc is None:
-            return
-        self.zoom = min(5.0, self.zoom * 1.15)
-        self.render_page()
+        self.set_zoom(self.zoom * 1.15)
 
     def zoom_out(self) -> None:
+        self.set_zoom(self.zoom / 1.15)
+
+    def set_zoom(self, new_zoom: float, anchor: tuple[int, int] | None = None) -> None:
         if self.doc is None:
             return
-        self.zoom = max(0.25, self.zoom / 1.15)
+        new_zoom = clamp_zoom(new_zoom)
+        if abs(new_zoom - self.zoom) < 1e-9:
+            return
+        if anchor is None:
+            anchor = (max(1, self.canvas.winfo_width()) // 2, max(1, self.canvas.winfo_height()) // 2)
+        anchor_x, anchor_y = anchor
+        old_zoom = self.zoom
+        page_x = (self.canvas.canvasx(anchor_x) - self.page_origin[0]) / old_zoom
+        page_y = (self.canvas.canvasy(anchor_y) - self.page_origin[1]) / old_zoom
+        self.zoom = new_zoom
         self.render_page()
+        self._scroll_canvas_to(
+            self.page_origin[0] + page_x * new_zoom - anchor_x,
+            self.page_origin[1] + page_y * new_zoom - anchor_y,
+        )
+
+    def _scroll_canvas_to(self, left: float, top: float) -> None:
+        region = str(self.canvas.cget("scrollregion")).split()
+        if len(region) != 4:
+            return
+        width, height = float(region[2]), float(region[3])
+        if width > 0:
+            self.canvas.xview_moveto(max(0.0, left) / width)
+        if height > 0:
+            self.canvas.yview_moveto(max(0.0, top) / height)
+
+    def _viewer_canvas_size(self) -> tuple[int, int]:
+        width = self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        if width < 50:
+            width = 820
+        if height < 50:
+            height = 640
+        return (max(200, width - 72), max(200, height - 56))
+
+    def _spread_layout_size(self) -> tuple[float, float] | None:
+        left_page, right_page = self.spread_pages_for_current()
+        pages = [page_index for page_index in (left_page, right_page) if page_index is not None]
+        if not pages:
+            return None
+        total_width = sum(self.doc.load_page(page_index).rect.width for page_index in pages) + (24 if len(pages) == 2 else 0)
+        if left_page is None and right_page is not None:
+            total_width = (self.doc.load_page(right_page).rect.width * 2) + 24
+        max_height = max(self.doc.load_page(page_index).rect.height for page_index in pages)
+        return (total_width, max_height)
 
     def fit_width(self) -> None:
         if not self._require_doc():
             return
-        canvas_width = max(200, self.canvas.winfo_width() - 72)
+        canvas_width, _ = self._viewer_canvas_size()
         if self.view_mode.get() == "spread":
-            left_page, right_page = self.spread_pages_for_current()
-            pages = [page_index for page_index in (left_page, right_page) if page_index is not None]
-            if not pages:
+            layout = self._spread_layout_size()
+            if layout is None:
                 return
-            total_width = sum(self.doc.load_page(page_index).rect.width for page_index in pages) + (24 if len(pages) == 2 else 0)
-            if left_page is None and right_page is not None:
-                total_width = (self.doc.load_page(right_page).rect.width * 2) + 24
-            self.zoom = max(0.25, min(5.0, canvas_width / total_width))
+            self.zoom = clamp_zoom(canvas_width / layout[0])
         else:
             page = self.doc.load_page(self.current_page)
-            self.zoom = max(0.25, min(5.0, canvas_width / page.rect.width))
+            self.zoom = clamp_zoom(canvas_width / page.rect.width)
         self.render_page()
+
+    def fit_page(self) -> None:
+        if not self._require_doc():
+            return
+        canvas_width, canvas_height = self._viewer_canvas_size()
+        if self.view_mode.get() == "spread":
+            layout = self._spread_layout_size()
+            if layout is None:
+                return
+            self.zoom = clamp_zoom(min(canvas_width / layout[0], canvas_height / layout[1]))
+        else:
+            rect = self.doc.load_page(self.current_page).rect
+            self.zoom = clamp_zoom(min(canvas_width / rect.width, canvas_height / rect.height))
+        self.render_page()
+        self.canvas.yview_moveto(0.0)
 
     def focus_search(self) -> None:
         self.search_entry.focus_set()
@@ -1070,6 +1585,12 @@ class PDFWorkbench:
             self.build_search_hits()
 
     def find_next(self) -> None:
+        self._find_step(1)
+
+    def find_previous(self) -> None:
+        self._find_step(-1)
+
+    def _find_step(self, step: int) -> None:
         if not self._require_doc():
             return
         query = self.search_text.get().strip()
@@ -1083,31 +1604,35 @@ class PDFWorkbench:
             self.render_page()
             self.set_status(f"No matches for '{query}'.")
             return
-        self.active_hit = (self.active_hit + 1) % len(self.search_hits)
+        self.active_hit = (self.active_hit + step) % len(self.search_hits)
         self.current_page = self.search_hits[self.active_hit][0]
         self.render_page()
+        self.scroll_to_active_hit()
         self.update_thumbnail_selection()
         self.set_status(f"Match {self.active_hit + 1} of {len(self.search_hits)}.")
 
-    def find_previous(self) -> None:
-        if not self._require_doc():
+    def scroll_to_active_hit(self) -> None:
+        if not (0 <= self.active_hit < len(self.search_hits)):
             return
-        query = self.search_text.get().strip()
-        if not query:
-            self.set_status("Enter search text first.")
+        page_index, rect = self.search_hits[self.active_hit]
+        display = self.displayed_pages.get(page_index)
+        if display is None:
             return
-        self.ensure_search_hits()
-        if not self.search_hits or self.active_hit == -1:
-            self.build_search_hits()
-        if not self.search_hits:
-            self.render_page()
-            self.set_status(f"No matches for '{query}'.")
+        region = str(self.canvas.cget("scrollregion")).split()
+        if len(region) != 4:
             return
-        self.active_hit = (self.active_hit - 1) % len(self.search_hits)
-        self.current_page = self.search_hits[self.active_hit][0]
-        self.render_page()
-        self.update_thumbnail_selection()
-        self.set_status(f"Match {self.active_hit + 1} of {len(self.search_hits)}.")
+        region_width, region_height = float(region[2]), float(region[3])
+        x_origin, y_origin, _, _ = display
+        hit_top = y_origin + rect.y0 * self.zoom
+        hit_left = x_origin + rect.x0 * self.zoom
+        view_top = self.canvas.canvasy(0)
+        view_bottom = self.canvas.canvasy(max(1, self.canvas.winfo_height()))
+        if not (view_top + 20 <= hit_top <= view_bottom - 40) and region_height > 0:
+            self.canvas.yview_moveto(max(0.0, hit_top - 90) / region_height)
+        view_left = self.canvas.canvasx(0)
+        view_right = self.canvas.canvasx(max(1, self.canvas.winfo_width()))
+        if not (view_left + 10 <= hit_left <= view_right - 40) and region_width > 0:
+            self.canvas.xview_moveto(max(0.0, hit_left - 90) / region_width)
 
     def draw_search_overlays(self) -> None:
         if self.doc is None:
@@ -1144,6 +1669,7 @@ class PDFWorkbench:
         pages = range(self.doc.page_count) if all_pages else [self.current_page]
         added = 0
         color = hex_to_rgb(self.active_color)
+        self.push_undo()
         for page_index in pages:
             page = self.doc.load_page(page_index)
             quads = page.search_for(query, quads=True)
@@ -1153,6 +1679,8 @@ class PDFWorkbench:
                     annot.set_colors(stroke=color)
                     annot.update()
                     added += 1
+        if not added:
+            self.discard_last_undo()
         if added:
             self.mark_dirty()
             self.build_search_hits()
@@ -1280,8 +1808,8 @@ class PDFWorkbench:
             window=self.text_editor_controls,
             anchor=tk.NW,
         )
-        self.text_editor.bind("<Control-Return>", lambda _event: self.apply_wysiwyg_text_edit())
-        self.text_editor.bind("<Escape>", lambda _event: self.cancel_wysiwyg_text_edit())
+        self.text_editor.bind("<Control-Return>", lambda _event: (self.apply_wysiwyg_text_edit(), "break")[1])
+        self.text_editor.bind("<Escape>", lambda _event: (self.cancel_wysiwyg_text_edit(), "break")[1])
         self.text_editor.focus_set()
         self.set_status("Editing PDF text. Ctrl+Enter applies; Esc cancels.")
 
@@ -1294,13 +1822,19 @@ class PDFWorkbench:
             return
         target = self.text_editor_target
         replacement = self.text_editor.get("1.0", "end-1c")
+        pushed = self.push_undo()
         try:
             fully_inserted = replace_text_target(self.doc, target, replacement)
         except ValueError as exc:
+            if pushed:
+                self.discard_last_undo()
             messagebox.showwarning("WYSIWYG Edit Text", str(exc), parent=self.root)
             return
         except Exception as exc:
-            messagebox.showerror("WYSIWYG Edit Failed", f"Could not edit the selected text.\n\n{exc}", parent=self.root)
+            self.mark_dirty()
+            self.render_page()
+            hint = " Press Ctrl+Z to restore the page." if pushed else ""
+            messagebox.showerror("WYSIWYG Edit Failed", f"Could not edit the selected text.\n\n{exc}{hint}", parent=self.root)
             return
         self.destroy_text_editor()
         self.clear_search_results()
@@ -1350,6 +1884,7 @@ class PDFWorkbench:
     def on_canvas_press(self, event) -> None:
         if self.doc is None:
             return
+        self.canvas.focus_set()
         tool = self.tool_var.get()
         if self.text_editor is not None:
             self.set_status("Apply or cancel the current text edit first.")
@@ -1380,7 +1915,8 @@ class PDFWorkbench:
         else:
             cx = self.canvas.canvasx(event.x)
             cy = self.canvas.canvasy(event.y)
-            self.draw.temp_item = self.canvas.create_rectangle(cx, cy, cx, cy, outline=self.active_color, width=2, dash=(4, 2))
+            outline = "#1c6fb8" if tool == "select_text" else self.active_color
+            self.draw.temp_item = self.canvas.create_rectangle(cx, cy, cx, cy, outline=outline, width=2, dash=(4, 2))
 
     def on_canvas_drag(self, event) -> None:
         if self.doc is None:
@@ -1439,6 +1975,11 @@ class PDFWorkbench:
             self.cleanup_temp_drawings()
             return
         rect = normalize_rect(self.draw.start_x, self.draw.start_y, x, y)
+        if tool == "select_text":
+            page_index = self.active_drag_page if self.active_drag_page is not None else self.current_page
+            self.cleanup_temp_drawings()
+            self.copy_text_in_rect(page_index, rect)
+            return
         if tool == "highlight":
             self.add_highlight_rect(rect)
         elif tool == "rectangle":
@@ -1449,6 +1990,18 @@ class PDFWorkbench:
         self.render_page()
         self.update_thumbnail_selection()
 
+    def copy_text_in_rect(self, page_index: int, rect: fitz.Rect) -> None:
+        if self.doc is None:
+            return
+        page = self.doc.load_page(page_index)
+        text = page.get_text("text", clip=rect, sort=True).strip()
+        if not text:
+            self.set_status("No text found in the selected area.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.set_status(f"Copied {len(text)} characters to the clipboard.")
+
     def cleanup_temp_drawings(self) -> None:
         if self.draw.temp_item is not None:
             self.canvas.delete(self.draw.temp_item)
@@ -1458,8 +2011,10 @@ class PDFWorkbench:
 
     def add_highlight_rect(self, rect: fitz.Rect) -> None:
         page = self.doc.load_page(self.current_page)
+        self.push_undo()
         annot = page.add_highlight_annot(rect)
         if annot is None:
+            self.discard_last_undo()
             return
         annot.set_colors(stroke=hex_to_rgb(self.active_color))
         annot.update()
@@ -1468,6 +2023,7 @@ class PDFWorkbench:
 
     def add_rectangle_annotation(self, rect: fitz.Rect) -> None:
         page = self.doc.load_page(self.current_page)
+        self.push_undo()
         annot = page.add_rect_annot(rect)
         annot.set_colors(stroke=hex_to_rgb(self.active_color))
         annot.set_border(width=max(0.5, self.stroke_width.get()))
@@ -1477,6 +2033,7 @@ class PDFWorkbench:
 
     def add_redaction_area(self, rect: fitz.Rect) -> None:
         page = self.doc.load_page(self.current_page)
+        self.push_undo()
         annot = page.add_redact_annot(rect, text="", fill=(0, 0, 0))
         annot.update()
         self.mark_dirty()
@@ -1487,6 +2044,7 @@ class PDFWorkbench:
         if not text:
             return
         page = self.doc.load_page(self.current_page)
+        self.push_undo()
         size = max(6.0, self.font_size.get())
         width = max(180, min(page.rect.width - x, len(text) * size * 0.65 + 24))
         height = max(size * 2.2, min(160, (text.count("\n") + 2) * size * 1.4))
@@ -1513,6 +2071,7 @@ class PDFWorkbench:
             return
         page = self.doc.load_page(self.current_page)
         handwriting = [[(x, y) for x, y in self.draw.points]]
+        self.push_undo()
         annot = page.add_ink_annot(handwriting)
         annot.set_colors(stroke=hex_to_rgb(self.active_color))
         annot.set_border(width=max(0.5, self.stroke_width.get()))
@@ -1529,6 +2088,7 @@ class PDFWorkbench:
         annots = list(page.annots() or [])
         for annot in reversed(annots):
             if annot.rect.contains(point):
+                self.push_undo()
                 page.delete_annot(annot)
                 self.mark_dirty()
                 self.render_page()
@@ -1541,11 +2101,24 @@ class PDFWorkbench:
         if not self._require_doc():
             return
         page = self.doc.load_page(self.current_page)
+        self.push_undo()
         page.set_rotation((page.rotation + degrees) % 360)
         self.mark_dirty()
         self.render_page()
         self.update_thumbnail_selection()
         self.set_status("Rotated page.")
+
+    def rotate_all_pages(self, degrees: int) -> None:
+        if not self._require_doc():
+            return
+        self.push_undo()
+        for page_index in range(self.doc.page_count):
+            page = self.doc.load_page(page_index)
+            page.set_rotation((page.rotation + degrees) % 360)
+        self.mark_dirty()
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status(f"Rotated all {self.doc.page_count} pages.")
 
     def move_page(self, direction: int) -> None:
         if not self._require_doc():
@@ -1553,23 +2126,27 @@ class PDFWorkbench:
         target = self.current_page + direction
         if target < 0 or target >= self.doc.page_count:
             return
+        self.push_undo()
         self.doc.move_page(self.current_page, target)
         self.current_page = target
         self.clear_search_results()
         self.mark_dirty()
         self.render_page()
         self.render_thumbnails()
+        self.populate_outline()
         self.set_status("Moved page.")
 
     def duplicate_page(self) -> None:
         if not self._require_doc():
             return
+        self.push_undo()
         self.doc.copy_page(self.current_page, self.current_page + 1)
         self.current_page += 1
         self.clear_search_results()
         self.mark_dirty()
         self.render_page()
         self.render_thumbnails()
+        self.populate_outline()
         self.set_status("Duplicated page.")
 
     def delete_page(self) -> None:
@@ -1580,12 +2157,14 @@ class PDFWorkbench:
             return
         if not messagebox.askyesno("Delete Page", f"Delete page {self.current_page + 1}?", parent=self.root):
             return
+        self.push_undo()
         self.doc.delete_page(self.current_page)
         self.current_page = min(self.current_page, self.doc.page_count - 1)
         self.clear_search_results()
         self.mark_dirty()
         self.render_page()
         self.render_thumbnails()
+        self.populate_outline()
         self.set_status("Deleted page.")
 
     def insert_pdf_pages(self) -> None:
@@ -1598,14 +2177,19 @@ class PDFWorkbench:
         )
         if not path:
             return
+        pushed = False
         try:
             source = fitz.open(path)
             if source.needs_pass:
                 password = simpledialog.askstring("Password Required", "Enter the PDF password:", show="*", parent=self.root)
-                if not password or not source.authenticate(password):
+                if password is None:
+                    source.close()
+                    return
+                if not source.authenticate(password):
                     source.close()
                     messagebox.showerror("Insert Failed", "The password was not accepted.", parent=self.root)
                     return
+            pushed = self.push_undo()
             self.doc.insert_pdf(source, start_at=self.current_page + 1)
             inserted = source.page_count
             source.close()
@@ -1614,16 +2198,33 @@ class PDFWorkbench:
             self.mark_dirty()
             self.render_page()
             self.render_thumbnails()
+            self.populate_outline()
             self.set_status(f"Inserted {inserted} page(s).")
         except Exception as exc:
+            if pushed:
+                self.discard_last_undo()
             messagebox.showerror("Insert Failed", f"Could not insert the PDF.\n\n{exc}", parent=self.root)
 
-    def extract_current_page(self) -> None:
+    def extract_pages(self) -> None:
         if not self._require_doc():
             return
-        default_name = f"page-{self.current_page + 1}.pdf"
+        spec = simpledialog.askstring(
+            "Extract Pages",
+            f"Pages to extract (1-{self.doc.page_count}), for example: 2-5, 8",
+            initialvalue=str(self.current_page + 1),
+            parent=self.root,
+        )
+        if not spec:
+            return
+        try:
+            pages = parse_page_ranges(spec, self.doc.page_count)
+        except ValueError as exc:
+            messagebox.showwarning("Extract Pages", str(exc), parent=self.root)
+            return
+        stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "document"
+        default_name = f"{stem} pages {spec.replace(' ', '').replace(',', '+')}.pdf"
         path = filedialog.asksaveasfilename(
-            title="Extract Current Page",
+            title="Extract Pages",
             initialdir=self.last_open_dir,
             initialfile=default_name,
             defaultextension=".pdf",
@@ -1631,14 +2232,18 @@ class PDFWorkbench:
         )
         if not path:
             return
+        if self.path and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.path)):
+            messagebox.showwarning("Extract Pages", "Choose a different file name than the open document.", parent=self.root)
+            return
         try:
             out = fitz.open()
-            out.insert_pdf(self.doc, from_page=self.current_page, to_page=self.current_page)
+            for page_index in pages:
+                out.insert_pdf(self.doc, from_page=page_index, to_page=page_index)
             out.save(path, garbage=4, deflate=True)
             out.close()
-            self.set_status(f"Extracted page to {os.path.basename(path)}.")
+            self.set_status(f"Extracted {len(pages)} page(s) to {os.path.basename(path)}.")
         except Exception as exc:
-            messagebox.showerror("Extract Failed", f"Could not extract the page.\n\n{exc}", parent=self.root)
+            messagebox.showerror("Extract Failed", f"Could not extract the pages.\n\n{exc}", parent=self.root)
 
     def apply_redactions(self) -> None:
         if not self._require_doc():
@@ -1650,11 +2255,14 @@ class PDFWorkbench:
         ):
             return
         applied_pages = 0
+        self.push_undo()
         try:
             for page_index in range(self.doc.page_count):
                 page = self.doc.load_page(page_index)
                 if page.apply_redactions():
                     applied_pages += 1
+            if not applied_pages:
+                self.discard_last_undo()
             if applied_pages:
                 self.mark_dirty()
                 self.render_page()
@@ -1677,15 +2285,27 @@ class PDFWorkbench:
         else:
             delta = event.delta
         if ctrl:
-            if delta > 0:
-                self.zoom_in()
-            else:
-                self.zoom_out()
+            factor = 1.15 if delta > 0 else 1 / 1.15
+            self.set_zoom(self.zoom * factor, anchor=(event.x, event.y))
             return
         if shift:
             self.canvas.xview_scroll(-1 if delta > 0 else 1, "units")
-        else:
-            self.canvas.yview_scroll(-3 if delta > 0 else 3, "units")
+            return
+        top, bottom = self.canvas.yview()
+        now = int(getattr(event, "time", 0))
+        cooled = now - self.last_wheel_flip_time >= WHEEL_FLIP_COOLDOWN_MS or now < self.last_wheel_flip_time
+        if delta < 0 and bottom >= 0.999:
+            if cooled and self.current_page < self.doc.page_count - 1:
+                self.last_wheel_flip_time = now
+                self.next_page()
+            return
+        if delta > 0 and top <= 0.001:
+            if cooled and self.current_page > 0:
+                self.last_wheel_flip_time = now
+                self.previous_page()
+                self.canvas.yview_moveto(1.0)
+            return
+        self.canvas.yview_scroll(-3 if delta > 0 else 3, "units")
 
 
 def main() -> int:
@@ -1708,6 +2328,27 @@ def main() -> int:
 
 
 def run_self_test() -> int:
+    assert parse_page_ranges("1-3,7", 10) == [0, 1, 2, 6]
+    assert parse_page_ranges("3-1", 5) == [2, 1, 0]
+    assert parse_page_ranges(" 2 ", 2) == [1]
+    for bad_spec in ("", "0", "abc", "4-9", "-2"):
+        try:
+            parse_page_ranges(bad_spec, 3)
+            raise AssertionError(f"parse_page_ranges accepted {bad_spec!r}")
+        except ValueError:
+            pass
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        os.environ["PDF_WORKBENCH_SETTINGS_DIR"] = tmp
+        try:
+            settings_path = settings_file_path()
+            write_json_settings(settings_path, {"recent_files": ["x.pdf"], "geometry": "1000x700+10+10"})
+            stored = read_json_settings(settings_path)
+            assert stored["recent_files"] == ["x.pdf"]
+            assert stored["geometry"] == "1000x700+10+10"
+        finally:
+            os.environ.pop("PDF_WORKBENCH_SETTINGS_DIR", None)
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         source = os.path.join(tmp, "source.pdf")
         edited = os.path.join(tmp, "edited.pdf")

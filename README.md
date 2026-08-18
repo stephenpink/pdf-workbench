@@ -18,28 +18,38 @@ python .\pdf_workbench.py "C:\path\to\file.pdf"
 
 ## Current Features
 
-- Open password-protected PDFs.
-- View pages with zoom, fit-width, lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
+- Open password-protected PDFs, with a recent-files menu and per-document memory of your last page, zoom, and view mode.
+- View pages with zoom (anchored at the mouse pointer), fit-width, fit-page, actual size, lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
+- Scrolling past the bottom or top edge of a page flips to the next or previous page, so a document reads continuously with the mouse wheel or Space.
+- Outline tab beside the Pages thumbnails: the PDF's bookmarks as a clickable tree.
 - Use single-page or two-page book/spread view. In spread view, PDF page 1 appears on the right opposite a blank page.
-- Search text, jump between matches, copy current page text, and highlight matches.
+- Search text, jump between matches (the view scrolls to the active match), copy page text, and highlight matches.
+- Select Text tool: drag a box over the page and the text inside is copied to the clipboard.
+- Undo/Redo for document changes (annotations, edits, redactions, page operations).
 - WYSIWYG text edit mode for replacing existing visible text blocks in-place.
 - Add highlight, free text, ink, rectangle, and redaction annotations.
 - Erase annotations by clicking them with the Erase tool.
 - Apply real redactions through PyMuPDF after marking redaction areas.
-- Rotate, move, duplicate, delete, extract, and insert pages from another PDF.
-- Save in place or save as a new PDF.
+- Rotate (one page or all), move, duplicate, delete, and insert pages; extract any page range (for example `2-5, 8`) to a new PDF.
+- Right-click the page for common page and view actions.
+- Save in place or save as a new PDF. Window size, panel layout, and annotation color are remembered between sessions (settings live in `%APPDATA%\PDF Workbench`).
 
 ## Shortcuts
 
 - `Ctrl+O`: open.
 - `Ctrl+S`: save.
 - `Ctrl+Shift+S`: save as.
-- `Ctrl+F`: find.
+- `Ctrl+Z` / `Ctrl+Y`: undo / redo document changes.
+- `Ctrl+F`: find. `F3` / `Shift+F3`: next / previous match. `Esc`: clear search.
+- `Ctrl+G`: jump to the page number box.
 - `Ctrl+E`: WYSIWYG edit existing text.
 - `Ctrl++` / `Ctrl+-`: zoom.
-- `Ctrl+0`: fit width.
-- `Page Up` / `Page Down`: previous or next page.
-- `Ctrl+Mouse Wheel`: zoom at the current page.
+- `Ctrl+0`: fit width. `Ctrl+2`: fit page. `Ctrl+1`: actual size.
+- `Page Up` / `Page Down`: previous or next page. `Home` / `End`: first or last page.
+- `Space` / `Shift+Space`: read forward or backward one screen at a time.
+- Arrow keys: scroll the page (after clicking it).
+- `Ctrl+Mouse Wheel`: zoom at the mouse pointer.
+- Mouse wheel past the page edge: flip to the next or previous page.
 
 ## Notes
 
