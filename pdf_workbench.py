@@ -1,0 +1,1758 @@
+import os
+import sys
+import tempfile
+import traceback
+import tkinter as tk
+from collections import OrderedDict
+from dataclasses import dataclass
+from math import ceil
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
+
+import fitz
+from PIL import Image, ImageTk
+
+
+APP_NAME = "PDF Workbench"
+MIN_DRAG_PIXELS = 4
+APP_ICON_RELATIVE_PATH = os.path.join("assets", "pdf_workbench.ico")
+PAGE_RENDER_CACHE_LIMIT = 8
+PAGE_PREFETCH_RADIUS = 1
+THUMBNAIL_CACHE_LIMIT = 96
+THUMBNAIL_BATCH_SIZE = 8
+
+
+@dataclass
+class DrawState:
+    tool: str = "pan"
+    start_x: float | None = None
+    start_y: float | None = None
+    temp_item: int | None = None
+    points: list[tuple[float, float]] | None = None
+
+
+@dataclass
+class TextEditTarget:
+    page_index: int
+    rect: fitz.Rect
+    text: str
+    font_size: float
+    fontname: str
+    color: tuple[float, float, float]
+
+
+def normalize_rect(x0: float, y0: float, x1: float, y1: float) -> fitz.Rect:
+    rect = fitz.Rect(x0, y0, x1, y1)
+    rect.normalize()
+    return rect
+
+
+def hex_to_rgb(color: str) -> tuple[float, float, float]:
+    color = color.lstrip("#")
+    if len(color) != 6:
+        return (0.0, 0.0, 0.0)
+    return (
+        int(color[0:2], 16) / 255,
+        int(color[2:4], 16) / 255,
+        int(color[4:6], 16) / 255,
+    )
+
+
+def fitz_rect_to_tuple(rect: fitz.Rect) -> tuple[float, float, float, float]:
+    return (rect.x0, rect.y0, rect.x1, rect.y1)
+
+
+def resource_path(relative_path: str) -> str:
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+def int_to_rgb(color: int | None) -> tuple[float, float, float]:
+    if color is None:
+        return (0.0, 0.0, 0.0)
+    return (
+        ((color >> 16) & 255) / 255,
+        ((color >> 8) & 255) / 255,
+        (color & 255) / 255,
+    )
+
+
+def builtin_font_name(font_name: str | None) -> str:
+    name = (font_name or "").lower()
+    if "cour" in name or "mono" in name:
+        return "cour"
+    if "times" in name or "serif" in name:
+        return "tiro"
+    return "helv"
+
+
+def clamp_rect(rect: fitz.Rect, bounds: fitz.Rect) -> fitz.Rect:
+    return fitz.Rect(
+        max(bounds.x0, rect.x0),
+        max(bounds.y0, rect.y0),
+        min(bounds.x1, rect.x1),
+        min(bounds.y1, rect.y1),
+    )
+
+
+def inflate_rect(rect: fitz.Rect, amount: float, bounds: fitz.Rect) -> fitz.Rect:
+    return clamp_rect(
+        fitz.Rect(rect.x0 - amount, rect.y0 - amount, rect.x1 + amount, rect.y1 + amount),
+        bounds,
+    )
+
+
+def expanded_text_rect(rect: fitz.Rect, text: str, font_size: float, page_rect: fitz.Rect) -> fitz.Rect:
+    margin = 8
+    max_width = max(40.0, page_rect.x1 - rect.x0 - margin)
+    longest_line = max((len(line) for line in text.splitlines()), default=1)
+    estimated_width = max(rect.width, min(max_width, longest_line * font_size * 0.62 + 16))
+    usable_width = max(1.0, estimated_width - 8)
+    estimated_lines = 0
+    for line in text.splitlines() or [""]:
+        estimated_lines += max(1, ceil((len(line) * font_size * 0.55) / usable_width))
+    estimated_height = max(rect.height, estimated_lines * font_size * 1.35 + 10)
+    return fitz.Rect(
+        rect.x0,
+        rect.y0,
+        min(page_rect.x1 - margin, rect.x0 + estimated_width),
+        min(page_rect.y1 - margin, rect.y0 + estimated_height),
+    )
+
+
+def page_has_redaction_annotations(page: fitz.Page) -> bool:
+    for annot in page.annots() or []:
+        if annot.type[0] == fitz.PDF_ANNOT_REDACT:
+            return True
+    return False
+
+
+def replace_text_target(doc: fitz.Document, target: TextEditTarget, replacement_text: str) -> bool:
+    page = doc.load_page(target.page_index)
+    if page_has_redaction_annotations(page):
+        raise ValueError("Apply or remove pending redaction areas on this page before editing existing text.")
+
+    redaction_rect = inflate_rect(target.rect, 1.5, page.rect)
+    redaction = page.add_redact_annot(redaction_rect, fill=(1, 1, 1))
+    redaction.update()
+    page.apply_redactions()
+
+    text = replacement_text.rstrip()
+    if not text:
+        return True
+
+    insert_rect = expanded_text_rect(target.rect, text, target.font_size, page.rect)
+    for size in (target.font_size, target.font_size * 0.9, target.font_size * 0.8, 6.0):
+        result = page.insert_textbox(
+            insert_rect,
+            text,
+            fontsize=max(6.0, size),
+            fontname=target.fontname,
+            color=target.color,
+            align=0,
+        )
+        if result >= 0:
+            return True
+    return False
+
+
+class PDFWorkbench:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(APP_NAME)
+        self._set_window_icon()
+        self.root.geometry("1320x860")
+        self.root.minsize(980, 680)
+
+        self.doc: fitz.Document | None = None
+        self.path: str | None = None
+        self.current_page = 0
+        self.zoom = 1.25
+        self.dirty = False
+        self.last_open_dir = os.path.expanduser("~")
+
+        self.active_color = "#f6c343"
+        self.stroke_width = tk.DoubleVar(value=2.0)
+        self.font_size = tk.DoubleVar(value=12.0)
+        self.search_text = tk.StringVar()
+        self.page_text = tk.StringVar(value="0")
+        self.zoom_text = tk.StringVar(value="125%")
+        self.status_text = tk.StringVar(value="Open a PDF to begin.")
+        self.tool_var = tk.StringVar(value="pan")
+        self.view_mode = tk.StringVar(value="single")
+        self.draw = DrawState()
+
+        self.page_origin = (24, 24)
+        self.page_pixel_width = 0
+        self.page_pixel_height = 0
+        self.page_photo: ImageTk.PhotoImage | None = None
+        self.page_photos: list[ImageTk.PhotoImage] = []
+        self.displayed_pages: dict[int, tuple[float, float, int, int]] = {}
+        self.active_drag_page: int | None = None
+        self.thumbnail_images: list[ImageTk.PhotoImage] = []
+        self.render_revision = 0
+        self.page_render_cache: OrderedDict[tuple[int, int, int], tuple[ImageTk.PhotoImage, int, int]] = OrderedDict()
+        self.page_prefetch_job: str | None = None
+        self.thumbnail_cache: OrderedDict[tuple[int, int], ImageTk.PhotoImage] = OrderedDict()
+        self.thumbnail_slots: dict[int, dict[str, object]] = {}
+        self.thumbnail_job: str | None = None
+        self.search_hits: list[tuple[int, fitz.Rect]] = []
+        self.search_query_cache = ""
+        self.active_hit = -1
+        self.text_editor: tk.Text | None = None
+        self.text_editor_window: int | None = None
+        self.text_editor_controls: ttk.Frame | None = None
+        self.text_editor_controls_window: int | None = None
+        self.text_editor_target: TextEditTarget | None = None
+        self.left_panel_visible = True
+        self.right_panel_visible = True
+
+        self._build_styles()
+        self._build_menu()
+        self._build_ui()
+        self._bind_shortcuts()
+        self._update_actions()
+
+        if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
+            self.open_path(sys.argv[1])
+
+    def _set_window_icon(self) -> None:
+        icon_path = resource_path(APP_ICON_RELATIVE_PATH)
+        if not os.path.exists(icon_path):
+            return
+        try:
+            self.root.iconbitmap(icon_path)
+        except tk.TclError:
+            pass
+
+    def _build_styles(self) -> None:
+        self.style = ttk.Style()
+        try:
+            self.style.theme_use("clam")
+        except tk.TclError:
+            pass
+        self.style.configure("Toolbar.TFrame", background="#eef1f4")
+        self.style.configure("Side.TFrame", background="#f7f8fa")
+        self.style.configure("Status.TLabel", padding=(8, 4))
+        self.style.configure("Tool.TButton", padding=(8, 5))
+        self.style.configure("Active.Tool.TButton", padding=(8, 5), relief="sunken")
+        self.style.configure("Danger.TButton", foreground="#8a1f11")
+
+    def _build_menu(self) -> None:
+        menu = tk.Menu(self.root)
+        self.root.config(menu=menu)
+
+        file_menu = tk.Menu(menu, tearoff=False)
+        file_menu.add_command(label="Open...", accelerator="Ctrl+O", command=self.open_file)
+        file_menu.add_command(label="Save", accelerator="Ctrl+S", command=self.save_file)
+        file_menu.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.save_file_as)
+        file_menu.add_separator()
+        file_menu.add_command(label="Extract Current Page...", command=self.extract_current_page)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.close)
+        menu.add_cascade(label="File", menu=file_menu)
+
+        edit_menu = tk.Menu(menu, tearoff=False)
+        edit_menu.add_command(label="Copy Current Page Text", command=self.copy_page_text)
+        edit_menu.add_command(label="Find", accelerator="Ctrl+F", command=self.focus_search)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="WYSIWYG Edit Text Tool", accelerator="Ctrl+E", command=lambda: self.set_tool("edit_text"))
+        edit_menu.add_command(label="Erase Annotation Tool", command=lambda: self.set_tool("erase"))
+        menu.add_cascade(label="Edit", menu=edit_menu)
+
+        view_menu = tk.Menu(menu, tearoff=False)
+        view_menu.add_command(label="Zoom In", accelerator="Ctrl++", command=self.zoom_in)
+        view_menu.add_command(label="Zoom Out", accelerator="Ctrl+-", command=self.zoom_out)
+        view_menu.add_command(label="Fit Width", accelerator="Ctrl+0", command=self.fit_width)
+        view_menu.add_separator()
+        view_menu.add_checkbutton(label="Two Page Book View", variable=self.view_mode, onvalue="spread", offvalue="single", command=self.set_view_mode_from_menu)
+        view_menu.add_command(label="Show / Hide Thumbnails", command=self.toggle_thumbnails_panel)
+        view_menu.add_command(label="Show / Hide Tools", command=self.toggle_tools_panel)
+        view_menu.add_separator()
+        view_menu.add_command(label="Previous Page", accelerator="Page Up", command=self.previous_page)
+        view_menu.add_command(label="Next Page", accelerator="Page Down", command=self.next_page)
+        menu.add_cascade(label="View", menu=view_menu)
+
+        page_menu = tk.Menu(menu, tearoff=False)
+        page_menu.add_command(label="Rotate Left", command=lambda: self.rotate_page(-90))
+        page_menu.add_command(label="Rotate Right", command=lambda: self.rotate_page(90))
+        page_menu.add_command(label="Move Page Up", command=lambda: self.move_page(-1))
+        page_menu.add_command(label="Move Page Down", command=lambda: self.move_page(1))
+        page_menu.add_command(label="Duplicate Page", command=self.duplicate_page)
+        page_menu.add_command(label="Insert Pages From PDF...", command=self.insert_pdf_pages)
+        page_menu.add_separator()
+        page_menu.add_command(label="Delete Page", command=self.delete_page)
+        menu.add_cascade(label="Page", menu=page_menu)
+
+        tools_menu = tk.Menu(menu, tearoff=False)
+        for label, tool in [
+            ("Pan / Select", "pan"),
+            ("Edit Existing Text", "edit_text"),
+            ("Highlight", "highlight"),
+            ("Text Box", "text"),
+            ("Ink", "ink"),
+            ("Rectangle", "rectangle"),
+            ("Redaction Area", "redact"),
+            ("Erase Annotation", "erase"),
+        ]:
+            tools_menu.add_radiobutton(label=label, value=tool, variable=self.tool_var, command=lambda t=tool: self.set_tool(t))
+        tools_menu.add_separator()
+        tools_menu.add_command(label="Apply Redactions", command=self.apply_redactions)
+        menu.add_cascade(label="Tools", menu=tools_menu)
+
+    def _build_ui(self) -> None:
+        toolbar = ttk.Frame(self.root, style="Toolbar.TFrame")
+        toolbar.pack(side=tk.TOP, fill=tk.X)
+
+        self._toolbar_button(toolbar, "Open", self.open_file).pack(side=tk.LEFT, padx=(8, 3), pady=6)
+        self._toolbar_button(toolbar, "Save", self.save_file).pack(side=tk.LEFT, padx=3, pady=6)
+        self._toolbar_button(toolbar, "Pages", self.toggle_thumbnails_panel).pack(side=tk.LEFT, padx=3, pady=6)
+        self._toolbar_button(toolbar, "Tools", self.toggle_tools_panel).pack(side=tk.LEFT, padx=3, pady=6)
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
+
+        self._toolbar_button(toolbar, "<", self.previous_page, width=3).pack(side=tk.LEFT, padx=2, pady=6)
+        page_entry = ttk.Entry(toolbar, width=6, textvariable=self.page_text)
+        page_entry.pack(side=tk.LEFT, padx=2, pady=6)
+        page_entry.bind("<Return>", self.go_to_page_from_entry)
+        self.page_count_label = ttk.Label(toolbar, text="/ 0")
+        self.page_count_label.pack(side=tk.LEFT, padx=(1, 4))
+        self._toolbar_button(toolbar, ">", self.next_page, width=3).pack(side=tk.LEFT, padx=2, pady=6)
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
+        self._toolbar_button(toolbar, "-", self.zoom_out, width=3).pack(side=tk.LEFT, padx=2, pady=6)
+        ttk.Label(toolbar, textvariable=self.zoom_text, width=6, anchor=tk.CENTER).pack(side=tk.LEFT, padx=2)
+        self._toolbar_button(toolbar, "+", self.zoom_in, width=3).pack(side=tk.LEFT, padx=2, pady=6)
+        self._toolbar_button(toolbar, "Fit", self.fit_width).pack(side=tk.LEFT, padx=3, pady=6)
+        self._toolbar_button(toolbar, "Spread", self.toggle_spread_mode).pack(side=tk.LEFT, padx=3, pady=6)
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
+        ttk.Label(toolbar, text="Find").pack(side=tk.LEFT, padx=(4, 2))
+        self.search_entry = ttk.Entry(toolbar, width=28, textvariable=self.search_text)
+        self.search_entry.pack(side=tk.LEFT, padx=2, pady=6)
+        self.search_entry.bind("<Return>", lambda _event: self.find_next())
+        self._toolbar_button(toolbar, "Prev", self.find_previous).pack(side=tk.LEFT, padx=2, pady=6)
+        self._toolbar_button(toolbar, "Next", self.find_next).pack(side=tk.LEFT, padx=2, pady=6)
+        self._toolbar_button(toolbar, "Highlight", self.highlight_search_matches).pack(side=tk.LEFT, padx=2, pady=6)
+
+        main = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        main.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.main_pane = main
+
+        left = ttk.Frame(main, style="Side.TFrame", width=190)
+        self.left_panel = left
+        left.pack_propagate(False)
+        ttk.Label(left, text="Pages", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=10, pady=(10, 4))
+        self.thumb_canvas = tk.Canvas(left, width=182, highlightthickness=0, background="#f7f8fa")
+        self.thumb_scroll = ttk.Scrollbar(left, orient=tk.VERTICAL, command=self.on_thumbnail_yview)
+        self.thumb_frame = ttk.Frame(self.thumb_canvas, style="Side.TFrame")
+        self.thumb_frame.bind("<Configure>", self.on_thumbnail_frame_configure)
+        self.thumb_canvas.bind("<Configure>", lambda _event: self.schedule_thumbnail_render())
+        self.thumb_canvas.bind("<MouseWheel>", self.on_thumbnail_mousewheel)
+        self.thumb_canvas.bind("<Button-4>", self.on_thumbnail_mousewheel)
+        self.thumb_canvas.bind("<Button-5>", self.on_thumbnail_mousewheel)
+        self.thumb_canvas.create_window((0, 0), window=self.thumb_frame, anchor=tk.NW)
+        self.thumb_canvas.configure(yscrollcommand=self.thumb_scroll.set)
+        self.thumb_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.thumb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        main.add(left, weight=0)
+
+        viewer_frame = ttk.Frame(main)
+        self.viewer_frame = viewer_frame
+        self.canvas = tk.Canvas(viewer_frame, background="#73777d", highlightthickness=0)
+        self.v_scroll = ttk.Scrollbar(viewer_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.h_scroll = ttk.Scrollbar(viewer_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.v_scroll.grid(row=0, column=1, sticky="ns")
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
+        viewer_frame.rowconfigure(0, weight=1)
+        viewer_frame.columnconfigure(0, weight=1)
+        main.add(viewer_frame, weight=1)
+
+        right = ttk.Frame(main, style="Side.TFrame", width=265)
+        self.right_panel = right
+        right.pack_propagate(False)
+        self._build_tools_panel(right)
+        main.add(right, weight=0)
+
+        status = ttk.Label(self.root, textvariable=self.status_text, style="Status.TLabel", anchor=tk.W)
+        status.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.canvas.bind("<ButtonPress-1>", self.on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
+        self.canvas.bind("<MouseWheel>", self.on_mousewheel)
+        self.canvas.bind("<Button-4>", self.on_mousewheel)
+        self.canvas.bind("<Button-5>", self.on_mousewheel)
+
+    def _build_tools_panel(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="Tools", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 6))
+
+        tool_grid = ttk.Frame(parent, style="Side.TFrame")
+        tool_grid.pack(fill=tk.X, padx=10)
+        tools = [
+            ("Pan", "pan"),
+            ("Edit Text", "edit_text"),
+            ("Highlight", "highlight"),
+            ("Text", "text"),
+            ("Ink", "ink"),
+            ("Box", "rectangle"),
+            ("Redact", "redact"),
+            ("Erase", "erase"),
+        ]
+        for index, (label, tool) in enumerate(tools):
+            btn = ttk.Radiobutton(tool_grid, text=label, value=tool, variable=self.tool_var, command=lambda t=tool: self.set_tool(t))
+            btn.grid(row=index // 2, column=index % 2, sticky="ew", padx=2, pady=2)
+        tool_grid.columnconfigure(0, weight=1)
+        tool_grid.columnconfigure(1, weight=1)
+
+        color_frame = ttk.LabelFrame(parent, text="Appearance")
+        color_frame.pack(fill=tk.X, padx=10, pady=10)
+        self.color_swatch = tk.Label(color_frame, background=self.active_color, width=4, relief=tk.RIDGE)
+        self.color_swatch.grid(row=0, column=0, padx=8, pady=8, sticky=tk.W)
+        ttk.Button(color_frame, text="Color", command=self.choose_color).grid(row=0, column=1, padx=4, pady=8, sticky=tk.W)
+        ttk.Label(color_frame, text="Line").grid(row=1, column=0, padx=8, pady=4, sticky=tk.W)
+        ttk.Spinbox(color_frame, from_=0.5, to=12, increment=0.5, textvariable=self.stroke_width, width=6).grid(row=1, column=1, padx=4, pady=4, sticky=tk.W)
+        ttk.Label(color_frame, text="Text").grid(row=2, column=0, padx=8, pady=4, sticky=tk.W)
+        ttk.Spinbox(color_frame, from_=6, to=72, increment=1, textvariable=self.font_size, width=6).grid(row=2, column=1, padx=4, pady=4, sticky=tk.W)
+
+        search_frame = ttk.LabelFrame(parent, text="Text")
+        search_frame.pack(fill=tk.X, padx=10, pady=4)
+        ttk.Button(search_frame, text="Copy Page Text", command=self.copy_page_text).pack(fill=tk.X, padx=8, pady=(8, 4))
+        ttk.Button(search_frame, text="Highlight All Matches", command=lambda: self.highlight_search_matches(all_pages=True)).pack(fill=tk.X, padx=8, pady=(0, 8))
+
+        page_frame = ttk.LabelFrame(parent, text="Page Operations")
+        page_frame.pack(fill=tk.X, padx=10, pady=10)
+        ttk.Button(page_frame, text="Rotate Left", command=lambda: self.rotate_page(-90)).grid(row=0, column=0, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Rotate Right", command=lambda: self.rotate_page(90)).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Move Up", command=lambda: self.move_page(-1)).grid(row=1, column=0, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Move Down", command=lambda: self.move_page(1)).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Duplicate", command=self.duplicate_page).grid(row=2, column=0, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Insert PDF", command=self.insert_pdf_pages).grid(row=2, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Extract Page", command=self.extract_current_page).grid(row=3, column=0, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Delete Page", command=self.delete_page, style="Danger.TButton").grid(row=3, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Button(page_frame, text="Apply Redactions", command=self.apply_redactions, style="Danger.TButton").grid(row=4, column=0, columnspan=2, sticky="ew", padx=4, pady=(8, 6))
+        page_frame.columnconfigure(0, weight=1)
+        page_frame.columnconfigure(1, weight=1)
+
+        help_text = (
+            "Drag on the page for highlight, ink, box, or redaction. "
+            "Click Edit Text on existing PDF text to change it in place. Redactions are only permanent after Apply Redactions."
+        )
+        ttk.Label(parent, text=help_text, wraplength=225, justify=tk.LEFT).pack(fill=tk.X, padx=12, pady=(4, 10))
+
+    def _toolbar_button(self, parent: tk.Widget, text: str, command, width: int | None = None) -> ttk.Button:
+        kwargs = {"text": text, "command": command}
+        if width is not None:
+            kwargs["width"] = width
+        return ttk.Button(parent, **kwargs)
+
+    def toggle_thumbnails_panel(self) -> None:
+        if self.left_panel_visible:
+            self.main_pane.forget(self.left_panel)
+            self.left_panel_visible = False
+            self.set_status("Thumbnails panel hidden.")
+        else:
+            self.main_pane.insert(0, self.left_panel, weight=0)
+            self.left_panel_visible = True
+            self.render_thumbnails()
+            self.set_status("Thumbnails panel shown.")
+
+    def toggle_tools_panel(self) -> None:
+        if self.right_panel_visible:
+            self.main_pane.forget(self.right_panel)
+            self.right_panel_visible = False
+            self.set_status("Tools panel hidden.")
+        else:
+            self.main_pane.add(self.right_panel, weight=0)
+            self.right_panel_visible = True
+            self.set_status("Tools panel shown.")
+
+    def toggle_spread_mode(self) -> None:
+        self.view_mode.set("single" if self.view_mode.get() == "spread" else "spread")
+        self.apply_view_mode_change()
+
+    def set_view_mode_from_menu(self) -> None:
+        self.apply_view_mode_change()
+
+    def apply_view_mode_change(self) -> None:
+        if self.doc is None:
+            return
+        self.render_page()
+        self.update_thumbnail_selection()
+        mode = "Two page book view" if self.view_mode.get() == "spread" else "Single page view"
+        self.set_status(f"{mode}.")
+
+    def _bind_shortcuts(self) -> None:
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Control-o>", lambda _event: self.open_file())
+        self.root.bind("<Control-s>", lambda _event: self.save_file())
+        self.root.bind("<Control-S>", lambda _event: self.save_file_as())
+        self.root.bind("<Control-e>", lambda _event: self.set_tool("edit_text"))
+        self.root.bind("<Control-f>", lambda _event: self.focus_search())
+        self.root.bind("<Control-plus>", lambda _event: self.zoom_in())
+        self.root.bind("<Control-equal>", lambda _event: self.zoom_in())
+        self.root.bind("<Control-minus>", lambda _event: self.zoom_out())
+        self.root.bind("<Control-0>", lambda _event: self.fit_width())
+        self.root.bind_all("<Prior>", lambda _event: self.previous_page())
+        self.root.bind_all("<Next>", lambda _event: self.next_page())
+
+    def _require_doc(self) -> bool:
+        if self.doc is None:
+            self.set_status("Open a PDF first.")
+            return False
+        return True
+
+    def _update_actions(self) -> None:
+        if self.doc is None:
+            self.page_text.set("0")
+            self.page_count_label.config(text="/ 0")
+            self.zoom_text.set(f"{round(self.zoom * 100)}%")
+            return
+        page_count = self.doc.page_count
+        self.current_page = max(0, min(self.current_page, page_count - 1))
+        self.page_text.set(str(self.current_page + 1))
+        self.page_count_label.config(text=f"/ {page_count}")
+        self.zoom_text.set(f"{round(self.zoom * 100)}%")
+        suffix = " *" if self.dirty else ""
+        name = os.path.basename(self.path) if self.path else "Untitled PDF"
+        self.root.title(f"{APP_NAME} - {name}{suffix}")
+
+    def set_status(self, message: str) -> None:
+        self.status_text.set(message)
+
+    def mark_dirty(self) -> None:
+        self.invalidate_render_caches()
+        self.dirty = True
+        self._update_actions()
+
+    def clear_search_results(self) -> None:
+        self.search_hits.clear()
+        self.search_query_cache = ""
+        self.active_hit = -1
+
+    def cancel_thumbnail_job(self) -> None:
+        if self.thumbnail_job is not None:
+            try:
+                self.root.after_cancel(self.thumbnail_job)
+            except tk.TclError:
+                pass
+            self.thumbnail_job = None
+
+    def cancel_page_prefetch_job(self) -> None:
+        if self.page_prefetch_job is not None:
+            try:
+                self.root.after_cancel(self.page_prefetch_job)
+            except tk.TclError:
+                pass
+            self.page_prefetch_job = None
+
+    def invalidate_render_caches(self) -> None:
+        self.cancel_page_prefetch_job()
+        self.render_revision += 1
+        self.page_render_cache.clear()
+        self.thumbnail_cache.clear()
+        for slot in self.thumbnail_slots.values():
+            label = slot.get("thumb")
+            if isinstance(label, (tk.Label, tk.Button)):
+                label.configure(image="", text="...", width=16, height=8)
+            slot.pop("photo", None)
+
+    def reset_render_caches(self) -> None:
+        self.cancel_thumbnail_job()
+        self.cancel_page_prefetch_job()
+        self.render_revision += 1
+        self.page_render_cache.clear()
+        self.thumbnail_cache.clear()
+        self.thumbnail_slots.clear()
+        self.thumbnail_images.clear()
+
+    def confirm_discard_changes(self) -> bool:
+        if not self.dirty:
+            return True
+        response = messagebox.askyesnocancel(
+            "Unsaved changes",
+            "Save changes before continuing?",
+            parent=self.root,
+        )
+        if response is None:
+            return False
+        if response:
+            return self.save_file()
+        return True
+
+    def open_file(self) -> None:
+        if not self.confirm_discard_changes():
+            return
+        path = filedialog.askopenfilename(
+            title="Open PDF",
+            initialdir=self.last_open_dir,
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if path:
+            self.open_path(path)
+
+    def open_path(self, path: str) -> None:
+        try:
+            doc = fitz.open(path)
+            if doc.needs_pass:
+                password = simpledialog.askstring("Password Required", "Enter the PDF password:", show="*", parent=self.root)
+                if not password or not doc.authenticate(password):
+                    doc.close()
+                    messagebox.showerror("Open Failed", "The password was not accepted.", parent=self.root)
+                    return
+            if self.doc is not None:
+                self.doc.close()
+            self.doc = doc
+            self.path = path
+            self.last_open_dir = os.path.dirname(path)
+            self.current_page = 0
+            self.dirty = False
+            self.reset_render_caches()
+            self.clear_search_results()
+            self.render_page()
+            self.render_thumbnails()
+            self.set_status(f"Opened {os.path.basename(path)}.")
+        except Exception as exc:
+            messagebox.showerror("Open Failed", f"Could not open the PDF.\n\n{exc}", parent=self.root)
+
+    def save_file(self) -> bool:
+        if not self._require_doc():
+            return False
+        if not self.path:
+            return self.save_file_as()
+        return self._save_to_original_path()
+
+    def save_file_as(self) -> bool:
+        if not self._require_doc():
+            return False
+        default_name = os.path.basename(self.path) if self.path else "document.pdf"
+        path = filedialog.asksaveasfilename(
+            title="Save PDF As",
+            initialdir=self.last_open_dir,
+            initialfile=default_name,
+            defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if not path:
+            return False
+        if self.path and os.path.abspath(path) == os.path.abspath(self.path):
+            return self._save_to_original_path()
+        try:
+            self.doc.save(path, garbage=4, deflate=True)
+            self.path = path
+            self.last_open_dir = os.path.dirname(path)
+            self.dirty = False
+            self._update_actions()
+            self.set_status(f"Saved {os.path.basename(path)}.")
+            return True
+        except Exception as exc:
+            messagebox.showerror("Save Failed", f"Could not save the PDF.\n\n{exc}", parent=self.root)
+            return False
+
+    def _save_to_original_path(self) -> bool:
+        assert self.doc is not None and self.path is not None
+        directory = os.path.dirname(self.path)
+        fd, temp_path = tempfile.mkstemp(prefix=".pdf-workbench-", suffix=".pdf", dir=directory)
+        os.close(fd)
+        try:
+            self.doc.save(temp_path, garbage=4, deflate=True)
+            page_number = self.current_page
+            self.doc.close()
+            os.replace(temp_path, self.path)
+            self.doc = fitz.open(self.path)
+            self.current_page = min(page_number, self.doc.page_count - 1)
+            self.dirty = False
+            self.reset_render_caches()
+            self.render_page()
+            self.render_thumbnails()
+            self.set_status(f"Saved {os.path.basename(self.path)}.")
+            return True
+        except Exception as exc:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+            messagebox.showerror("Save Failed", f"Could not save the PDF.\n\n{exc}", parent=self.root)
+            return False
+
+    def close(self) -> None:
+        if not self.confirm_discard_changes():
+            return
+        self.destroy_text_editor()
+        self.cancel_page_prefetch_job()
+        self.cancel_thumbnail_job()
+        if self.doc is not None:
+            self.doc.close()
+        self.root.destroy()
+
+    def get_page_render(self, page_index: int, zoom: float) -> tuple[ImageTk.PhotoImage, int, int]:
+        assert self.doc is not None
+        zoom_key = int(round(zoom * 1000))
+        cache_key = (self.render_revision, page_index, zoom_key)
+        cached = self.page_render_cache.get(cache_key)
+        if cached is None:
+            page = self.doc.load_page(page_index)
+            matrix = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
+            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            photo = ImageTk.PhotoImage(image)
+            cached = (photo, pix.width, pix.height)
+            self.page_render_cache[cache_key] = cached
+        self.page_render_cache.move_to_end(cache_key)
+        while len(self.page_render_cache) > PAGE_RENDER_CACHE_LIMIT:
+            self.page_render_cache.popitem(last=False)
+        return cached
+
+    def schedule_page_prefetch(self) -> None:
+        if self.doc is None:
+            return
+        self.cancel_page_prefetch_job()
+        self.page_prefetch_job = self.root.after(90, self.prefetch_adjacent_pages)
+
+    def prefetch_adjacent_pages(self) -> None:
+        self.page_prefetch_job = None
+        if self.doc is None:
+            return
+        zoom_key = int(round(self.zoom * 1000))
+        candidates: list[int] = []
+        for offset in range(1, PAGE_PREFETCH_RADIUS + 1):
+            candidates.extend([self.current_page + offset, self.current_page - offset])
+        for page_index in candidates:
+            if page_index < 0 or page_index >= self.doc.page_count:
+                continue
+            cache_key = (self.render_revision, page_index, zoom_key)
+            if cache_key in self.page_render_cache:
+                continue
+            try:
+                self.get_page_render(page_index, self.zoom)
+            except Exception:
+                return
+            break
+
+    def render_page(self) -> None:
+        if self.text_editor is not None:
+            self.destroy_text_editor()
+        if self.doc is None or self.doc.page_count == 0:
+            self.canvas.delete("all")
+            self._update_actions()
+            return
+        try:
+            self.canvas.delete("all")
+            self.displayed_pages.clear()
+            self.page_photos.clear()
+            if self.view_mode.get() == "spread":
+                self.render_spread_pages()
+            else:
+                self.render_single_page()
+            self.draw_search_overlays()
+            self._update_actions()
+            self.schedule_page_prefetch()
+        except Exception as exc:
+            self.set_status(f"Render failed: {exc}")
+
+    def render_single_page(self) -> None:
+        self.page_photo, self.page_pixel_width, self.page_pixel_height = self.get_page_render(self.current_page, self.zoom)
+        self.page_photos = [self.page_photo]
+        x0, y0 = self.page_origin
+        self.draw_page_frame(x0, y0, self.page_pixel_width, self.page_pixel_height)
+        self.canvas.create_image(x0, y0, image=self.page_photo, anchor=tk.NW)
+        self.displayed_pages[self.current_page] = (x0, y0, self.page_pixel_width, self.page_pixel_height)
+        self.canvas.configure(scrollregion=(0, 0, self.page_pixel_width + (2 * x0), self.page_pixel_height + (2 * y0)))
+
+    def spread_pages_for_current(self) -> tuple[int | None, int | None]:
+        if self.doc is None or self.doc.page_count == 0:
+            return (None, None)
+        if self.current_page <= 0:
+            return (None, 0)
+        left = 1 + ((self.current_page - 1) // 2) * 2
+        right = left + 1 if left + 1 < self.doc.page_count else None
+        return (left, right)
+
+    def render_spread_pages(self) -> None:
+        assert self.doc is not None
+        left_page, right_page = self.spread_pages_for_current()
+        gap = 24
+        x0, y0 = self.page_origin
+        page_specs: list[tuple[int | None, ImageTk.PhotoImage | None, int, int]] = []
+        reference_page = right_page if right_page is not None else left_page
+        reference_width = reference_height = 0
+        if reference_page is not None:
+            _, reference_width, reference_height = self.get_page_render(reference_page, self.zoom)
+
+        for page_index in (left_page, right_page):
+            if page_index is None:
+                page_specs.append((None, None, reference_width, reference_height))
+                continue
+            photo, width, height = self.get_page_render(page_index, self.zoom)
+            self.page_photos.append(photo)
+            page_specs.append((page_index, photo, width, height))
+
+        cursor_x = x0
+        max_height = 0
+        total_width = 0
+        for index, (page_index, photo, width, height) in enumerate(page_specs):
+            if width <= 0 or height <= 0:
+                continue
+            self.draw_page_frame(cursor_x, y0, width, height)
+            if photo is not None and page_index is not None:
+                self.canvas.create_image(cursor_x, y0, image=photo, anchor=tk.NW)
+                self.displayed_pages[page_index] = (cursor_x, y0, width, height)
+            max_height = max(max_height, height)
+            total_width += width
+            if index == 0:
+                cursor_x += width + gap
+                total_width += gap
+
+        self.page_pixel_width = max(1, total_width)
+        self.page_pixel_height = max(1, max_height)
+        self.canvas.configure(scrollregion=(0, 0, self.page_pixel_width + (2 * x0), self.page_pixel_height + (2 * y0)))
+
+    def draw_page_frame(self, x0: float, y0: float, width: int, height: int) -> None:
+        self.canvas.create_rectangle(
+            x0 - 1,
+            y0 - 1,
+            x0 + width + 1,
+            y0 + height + 1,
+            fill="#ffffff",
+            outline="#50545a",
+            width=1,
+        )
+
+    def render_thumbnails(self) -> None:
+        self.cancel_thumbnail_job()
+        for child in self.thumb_frame.winfo_children():
+            child.destroy()
+        self.thumbnail_slots.clear()
+        if self.doc is None:
+            return
+        max_pages = self.doc.page_count
+        for page_index in range(max_pages):
+            frame = tk.Frame(self.thumb_frame, background="#f7f8fa", padx=5, pady=5)
+            border = "#1c6fb8" if page_index == self.current_page else "#c5cbd3"
+            thumb = tk.Button(
+                frame,
+                text="...",
+                command=lambda i=page_index: self.open_thumbnail_page(i),
+                background="#ffffff",
+                foreground="#6b7280",
+                width=16,
+                height=8,
+                borderwidth=2,
+                relief=tk.SOLID,
+                highlightbackground=border,
+                highlightthickness=2,
+                compound=tk.CENTER,
+                cursor="hand2",
+                takefocus=False,
+            )
+            text = tk.Label(frame, text=str(page_index + 1), background="#f7f8fa", foreground="#24272c")
+            thumb.pack()
+            text.pack(pady=(2, 0))
+            frame.pack(fill=tk.X, padx=10, pady=4)
+            self.thumbnail_slots[page_index] = {"frame": frame, "thumb": thumb, "text": text}
+            for widget in (frame, text):
+                widget.bind("<Button-1>", lambda _event, i=page_index: self.open_thumbnail_page(i))
+                widget.configure(cursor="hand2")
+            for widget in (frame, thumb, text):
+                widget.bind("<MouseWheel>", self.on_thumbnail_mousewheel)
+                widget.bind("<Button-4>", self.on_thumbnail_mousewheel)
+                widget.bind("<Button-5>", self.on_thumbnail_mousewheel)
+        self.update_thumbnail_selection()
+        self.schedule_thumbnail_render(delay=1)
+
+    def on_thumbnail_frame_configure(self, _event=None) -> None:
+        self.thumb_canvas.configure(scrollregion=self.thumb_canvas.bbox("all"))
+        self.schedule_thumbnail_render()
+
+    def on_thumbnail_yview(self, *args) -> None:
+        self.thumb_canvas.yview(*args)
+        self.schedule_thumbnail_render(delay=15)
+
+    def on_thumbnail_mousewheel(self, event) -> str:
+        if event.num == 4:
+            delta = 120
+        elif event.num == 5:
+            delta = -120
+        else:
+            delta = event.delta
+        self.thumb_canvas.yview_scroll(-3 if delta > 0 else 3, "units")
+        self.schedule_thumbnail_render(delay=15)
+        return "break"
+
+    def schedule_thumbnail_render(self, delay: int = 30) -> None:
+        if self.doc is None or not self.thumbnail_slots:
+            return
+        self.cancel_thumbnail_job()
+        self.thumbnail_job = self.root.after(delay, self.render_visible_thumbnails)
+
+    def visible_thumbnail_indices(self) -> set[int]:
+        if self.doc is None:
+            return set()
+        canvas_top = self.thumb_canvas.canvasy(0)
+        canvas_bottom = canvas_top + max(1, self.thumb_canvas.winfo_height())
+        preload_top = canvas_top - 450
+        preload_bottom = canvas_bottom + 650
+        visible: set[int] = set()
+        for page_index, slot in self.thumbnail_slots.items():
+            frame = slot.get("frame")
+            if not isinstance(frame, tk.Frame):
+                continue
+            y0 = frame.winfo_y()
+            y1 = y0 + max(1, frame.winfo_height())
+            if y1 >= preload_top and y0 <= preload_bottom:
+                visible.add(page_index)
+        if not visible:
+            visible.update(range(min(self.doc.page_count, 12)))
+        for page_index in range(max(0, self.current_page - 2), min(self.doc.page_count, self.current_page + 3)):
+            visible.add(page_index)
+        return visible
+
+    def render_visible_thumbnails(self) -> None:
+        self.thumbnail_job = None
+        if self.doc is None:
+            return
+        visible = self.visible_thumbnail_indices()
+        pending = [
+            page_index
+            for page_index in sorted(visible)
+            if (self.render_revision, page_index) not in self.thumbnail_cache or "photo" not in self.thumbnail_slots.get(page_index, {})
+        ]
+        for page_index in pending[:THUMBNAIL_BATCH_SIZE]:
+            self.render_thumbnail(page_index)
+        self.trim_thumbnail_cache(visible)
+        if len(pending) > THUMBNAIL_BATCH_SIZE:
+            self.schedule_thumbnail_render(delay=20)
+
+    def render_thumbnail(self, page_index: int) -> None:
+        if self.doc is None or page_index < 0 or page_index >= self.doc.page_count:
+            return
+        slot = self.thumbnail_slots.get(page_index)
+        if slot is None:
+            return
+        cache_key = (self.render_revision, page_index)
+        photo = self.thumbnail_cache.get(cache_key)
+        if photo is None:
+            page = self.doc.load_page(page_index)
+            page_rect = page.rect
+            scale = min(120 / page_rect.width, 160 / page_rect.height, 0.35)
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, annots=True)
+            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            photo = ImageTk.PhotoImage(image)
+            self.thumbnail_cache[cache_key] = photo
+        self.thumbnail_cache.move_to_end(cache_key)
+        thumb = slot.get("thumb")
+        if isinstance(thumb, (tk.Label, tk.Button)):
+            thumb.configure(image=photo, text="", width=photo.width(), height=photo.height())
+        slot["photo"] = photo
+
+    def trim_thumbnail_cache(self, keep: set[int]) -> None:
+        keep_keys = {(self.render_revision, index) for index in keep}
+        while len(self.thumbnail_cache) > THUMBNAIL_CACHE_LIMIT:
+            remove_key = None
+            for cache_key in self.thumbnail_cache.keys():
+                if cache_key not in keep_keys:
+                    remove_key = cache_key
+                    break
+            if remove_key is None:
+                break
+            self.thumbnail_cache.pop(remove_key, None)
+            _, page_index = remove_key
+            slot = self.thumbnail_slots.get(page_index)
+            if slot is not None and page_index not in keep:
+                thumb = slot.get("thumb")
+                if isinstance(thumb, (tk.Label, tk.Button)):
+                    thumb.configure(image="", text="...", width=16, height=8)
+                slot.pop("photo", None)
+
+    def update_thumbnail_selection(self) -> None:
+        for page_index, slot in self.thumbnail_slots.items():
+            thumb = slot.get("thumb")
+            if isinstance(thumb, (tk.Label, tk.Button)):
+                border = "#1c6fb8" if page_index == self.current_page else "#c5cbd3"
+                thumb.configure(highlightbackground=border)
+        self.schedule_thumbnail_render()
+
+    def open_thumbnail_page(self, page_index: int) -> None:
+        self.go_to_page(page_index)
+        self.canvas.focus_set()
+
+    def go_to_page(self, page_index: int) -> None:
+        if not self._require_doc():
+            return
+        self.current_page = max(0, min(page_index, self.doc.page_count - 1))
+        self.render_page()
+        self.update_thumbnail_selection()
+
+    def go_to_page_from_entry(self, _event=None) -> None:
+        if not self._require_doc():
+            return
+        try:
+            page_num = int(self.page_text.get())
+        except ValueError:
+            self._update_actions()
+            return
+        self.go_to_page(page_num - 1)
+
+    def previous_page(self) -> None:
+        if self.doc is None or self.current_page <= 0:
+            return
+        if self.view_mode.get() == "spread":
+            left_page, _right_page = self.spread_pages_for_current()
+            target = 0 if left_page is None or left_page <= 1 else left_page - 2
+            self.go_to_page(target)
+        else:
+            self.go_to_page(self.current_page - 1)
+
+    def next_page(self) -> None:
+        if self.doc is None or self.current_page >= self.doc.page_count - 1:
+            return
+        if self.view_mode.get() == "spread":
+            if self.current_page == 0:
+                target = 1
+            else:
+                left_page, _right_page = self.spread_pages_for_current()
+                target = (left_page or self.current_page) + 2
+            self.go_to_page(min(target, self.doc.page_count - 1))
+        else:
+            self.go_to_page(self.current_page + 1)
+
+    def zoom_in(self) -> None:
+        if self.doc is None:
+            return
+        self.zoom = min(5.0, self.zoom * 1.15)
+        self.render_page()
+
+    def zoom_out(self) -> None:
+        if self.doc is None:
+            return
+        self.zoom = max(0.25, self.zoom / 1.15)
+        self.render_page()
+
+    def fit_width(self) -> None:
+        if not self._require_doc():
+            return
+        canvas_width = max(200, self.canvas.winfo_width() - 72)
+        if self.view_mode.get() == "spread":
+            left_page, right_page = self.spread_pages_for_current()
+            pages = [page_index for page_index in (left_page, right_page) if page_index is not None]
+            if not pages:
+                return
+            total_width = sum(self.doc.load_page(page_index).rect.width for page_index in pages) + (24 if len(pages) == 2 else 0)
+            if left_page is None and right_page is not None:
+                total_width = (self.doc.load_page(right_page).rect.width * 2) + 24
+            self.zoom = max(0.25, min(5.0, canvas_width / total_width))
+        else:
+            page = self.doc.load_page(self.current_page)
+            self.zoom = max(0.25, min(5.0, canvas_width / page.rect.width))
+        self.render_page()
+
+    def focus_search(self) -> None:
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, tk.END)
+
+    def build_search_hits(self) -> None:
+        self.clear_search_results()
+        if self.doc is None:
+            return
+        query = self.search_text.get().strip()
+        if not query:
+            return
+        self.search_query_cache = query
+        for page_index in range(self.doc.page_count):
+            page = self.doc.load_page(page_index)
+            for rect in page.search_for(query):
+                self.search_hits.append((page_index, rect))
+
+    def ensure_search_hits(self) -> None:
+        query = self.search_text.get().strip()
+        if self.search_query_cache != query:
+            self.build_search_hits()
+
+    def find_next(self) -> None:
+        if not self._require_doc():
+            return
+        query = self.search_text.get().strip()
+        if not query:
+            self.set_status("Enter search text first.")
+            return
+        self.ensure_search_hits()
+        if not self.search_hits or self.active_hit == -1:
+            self.build_search_hits()
+        if not self.search_hits:
+            self.render_page()
+            self.set_status(f"No matches for '{query}'.")
+            return
+        self.active_hit = (self.active_hit + 1) % len(self.search_hits)
+        self.current_page = self.search_hits[self.active_hit][0]
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status(f"Match {self.active_hit + 1} of {len(self.search_hits)}.")
+
+    def find_previous(self) -> None:
+        if not self._require_doc():
+            return
+        query = self.search_text.get().strip()
+        if not query:
+            self.set_status("Enter search text first.")
+            return
+        self.ensure_search_hits()
+        if not self.search_hits or self.active_hit == -1:
+            self.build_search_hits()
+        if not self.search_hits:
+            self.render_page()
+            self.set_status(f"No matches for '{query}'.")
+            return
+        self.active_hit = (self.active_hit - 1) % len(self.search_hits)
+        self.current_page = self.search_hits[self.active_hit][0]
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status(f"Match {self.active_hit + 1} of {len(self.search_hits)}.")
+
+    def draw_search_overlays(self) -> None:
+        if self.doc is None:
+            return
+        query = self.search_text.get().strip()
+        if not query:
+            return
+        self.ensure_search_hits()
+        matrix = fitz.Matrix(self.zoom, self.zoom)
+        for index, (page_index, rect) in enumerate(self.search_hits):
+            if page_index not in self.displayed_pages:
+                continue
+            x_origin, y_origin, _, _ = self.displayed_pages[page_index]
+            display = rect * matrix
+            is_active = index == self.active_hit
+            self.canvas.create_rectangle(
+                x_origin + display.x0,
+                y_origin + display.y0,
+                x_origin + display.x1,
+                y_origin + display.y1,
+                outline="#d98200" if not is_active else "#e60023",
+                width=2 if not is_active else 3,
+                tags=("search",),
+            )
+
+    def highlight_search_matches(self, all_pages: bool = False) -> None:
+        if not self._require_doc():
+            return
+        query = self.search_text.get().strip()
+        if not query:
+            self.set_status("Enter search text first.")
+            self.focus_search()
+            return
+        pages = range(self.doc.page_count) if all_pages else [self.current_page]
+        added = 0
+        color = hex_to_rgb(self.active_color)
+        for page_index in pages:
+            page = self.doc.load_page(page_index)
+            quads = page.search_for(query, quads=True)
+            for quad in quads:
+                annot = page.add_highlight_annot(quad)
+                if annot is not None:
+                    annot.set_colors(stroke=color)
+                    annot.update()
+                    added += 1
+        if added:
+            self.mark_dirty()
+            self.build_search_hits()
+            self.render_page()
+            self.update_thumbnail_selection()
+        self.set_status(f"Added {added} highlight annotations.")
+
+    def copy_page_text(self) -> None:
+        if not self._require_doc():
+            return
+        page = self.doc.load_page(self.current_page)
+        text = page.get_text("text")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.set_status("Copied current page text to the clipboard.")
+
+    def set_tool(self, tool: str) -> None:
+        self.tool_var.set(tool)
+        self.draw.tool = tool
+        self.set_status(f"Tool: {tool}.")
+
+    def destroy_text_editor(self) -> None:
+        if self.text_editor_window is not None:
+            self.canvas.delete(self.text_editor_window)
+        if self.text_editor_controls_window is not None:
+            self.canvas.delete(self.text_editor_controls_window)
+        if self.text_editor is not None:
+            self.text_editor.destroy()
+        if self.text_editor_controls is not None:
+            self.text_editor_controls.destroy()
+        self.text_editor = None
+        self.text_editor_window = None
+        self.text_editor_controls = None
+        self.text_editor_controls_window = None
+        self.text_editor_target = None
+
+    def find_text_edit_target(self, x: float, y: float) -> TextEditTarget | None:
+        if self.doc is None:
+            return None
+        page = self.doc.load_page(self.current_page)
+        point = fitz.Point(x, y)
+        candidates: list[tuple[float, TextEditTarget]] = []
+        text_data = page.get_text("dict")
+        for block in text_data.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            rect = fitz.Rect(block.get("bbox", (0, 0, 0, 0)))
+            if rect.is_empty:
+                continue
+            padded = inflate_rect(rect, 3.0, page.rect)
+            if not padded.contains(point):
+                continue
+            lines: list[str] = []
+            first_span = None
+            for line in block.get("lines", []):
+                line_text = "".join(span.get("text", "") for span in line.get("spans", []))
+                if line_text.strip():
+                    lines.append(line_text)
+                if first_span is None:
+                    first_span = next((span for span in line.get("spans", []) if span.get("text", "").strip()), None)
+            text = "\n".join(lines).strip()
+            if not text or first_span is None:
+                continue
+            target = TextEditTarget(
+                page_index=self.current_page,
+                rect=rect,
+                text=text,
+                font_size=float(first_span.get("size", 12.0)),
+                fontname=builtin_font_name(first_span.get("font")),
+                color=int_to_rgb(first_span.get("color")),
+            )
+            candidates.append((rect.width * rect.height, target))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    def start_wysiwyg_text_edit(self, x: float, y: float) -> None:
+        if self.text_editor is not None:
+            self.set_status("Apply or cancel the current text edit first.")
+            return
+        target = self.find_text_edit_target(x, y)
+        if target is None:
+            self.set_status("No editable text block found at that point.")
+            return
+        self.text_editor_target = target
+        display = self.displayed_pages.get(target.page_index, (*self.page_origin, self.page_pixel_width, self.page_pixel_height))
+        canvas_x = display[0] + target.rect.x0 * self.zoom
+        canvas_y = display[1] + target.rect.y0 * self.zoom
+        editor_width = max(160, int(target.rect.width * self.zoom + 24))
+        editor_height = max(46, int(target.rect.height * self.zoom + 24))
+        editor_font_size = max(8, int(target.font_size * self.zoom))
+
+        self.text_editor = tk.Text(
+            self.canvas,
+            wrap=tk.WORD,
+            undo=True,
+            font=("Segoe UI", editor_font_size),
+            background="#fffef6",
+            foreground="#111827",
+            insertbackground="#111827",
+            relief=tk.SOLID,
+            borderwidth=1,
+            highlightthickness=2,
+            highlightbackground="#d98200",
+            highlightcolor="#d98200",
+        )
+        self.text_editor.insert("1.0", target.text)
+        self.text_editor.tag_add("sel", "1.0", "end-1c")
+        self.text_editor_window = self.canvas.create_window(
+            canvas_x,
+            canvas_y,
+            window=self.text_editor,
+            anchor=tk.NW,
+            width=editor_width,
+            height=editor_height,
+        )
+
+        self.text_editor_controls = ttk.Frame(self.canvas)
+        ttk.Button(self.text_editor_controls, text="Apply", command=self.apply_wysiwyg_text_edit).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(self.text_editor_controls, text="Cancel", command=lambda: self.cancel_wysiwyg_text_edit()).pack(side=tk.LEFT)
+        self.text_editor_controls_window = self.canvas.create_window(
+            canvas_x,
+            canvas_y + editor_height + 6,
+            window=self.text_editor_controls,
+            anchor=tk.NW,
+        )
+        self.text_editor.bind("<Control-Return>", lambda _event: self.apply_wysiwyg_text_edit())
+        self.text_editor.bind("<Escape>", lambda _event: self.cancel_wysiwyg_text_edit())
+        self.text_editor.focus_set()
+        self.set_status("Editing PDF text. Ctrl+Enter applies; Esc cancels.")
+
+    def cancel_wysiwyg_text_edit(self) -> None:
+        self.destroy_text_editor()
+        self.set_status("Canceled text edit.")
+
+    def apply_wysiwyg_text_edit(self) -> None:
+        if self.doc is None or self.text_editor is None or self.text_editor_target is None:
+            return
+        target = self.text_editor_target
+        replacement = self.text_editor.get("1.0", "end-1c")
+        try:
+            fully_inserted = replace_text_target(self.doc, target, replacement)
+        except ValueError as exc:
+            messagebox.showwarning("WYSIWYG Edit Text", str(exc), parent=self.root)
+            return
+        except Exception as exc:
+            messagebox.showerror("WYSIWYG Edit Failed", f"Could not edit the selected text.\n\n{exc}", parent=self.root)
+            return
+        self.destroy_text_editor()
+        self.clear_search_results()
+        self.mark_dirty()
+        self.render_page()
+        self.update_thumbnail_selection()
+        if fully_inserted:
+            self.set_status("Edited existing PDF text.")
+        else:
+            self.set_status("Edited text, but the replacement may not fully fit in the original area.")
+
+    def choose_color(self) -> None:
+        color = colorchooser.askcolor(color=self.active_color, parent=self.root)
+        if color and color[1]:
+            self.active_color = color[1]
+            self.color_swatch.config(background=self.active_color)
+
+    def event_to_page_location(self, event) -> tuple[int, float, float] | None:
+        if self.doc is None:
+            return None
+        canvas_x = self.canvas.canvasx(event.x)
+        canvas_y = self.canvas.canvasy(event.y)
+        for page_index, (x0, y0, width, height) in self.displayed_pages.items():
+            local_x = canvas_x - x0
+            local_y = canvas_y - y0
+            if 0 <= local_x <= width and 0 <= local_y <= height:
+                return (page_index, local_x / self.zoom, local_y / self.zoom)
+        return None
+
+    def event_to_page_xy(self, event, page_index: int | None = None) -> tuple[float, float] | None:
+        if self.doc is None:
+            return None
+        if page_index is None:
+            location = self.event_to_page_location(event)
+            if location is None:
+                return None
+            return (location[1], location[2])
+        display = self.displayed_pages.get(page_index)
+        if display is None:
+            return None
+        canvas_x = self.canvas.canvasx(event.x) - display[0]
+        canvas_y = self.canvas.canvasy(event.y) - display[1]
+        if canvas_x < 0 or canvas_y < 0 or canvas_x > display[2] or canvas_y > display[3]:
+            return None
+        return (canvas_x / self.zoom, canvas_y / self.zoom)
+
+    def on_canvas_press(self, event) -> None:
+        if self.doc is None:
+            return
+        tool = self.tool_var.get()
+        if self.text_editor is not None:
+            self.set_status("Apply or cancel the current text edit first.")
+            return
+        self.draw = DrawState(tool=tool)
+        if tool == "pan":
+            self.canvas.scan_mark(event.x, event.y)
+            return
+        location = self.event_to_page_location(event)
+        if location is None:
+            return
+        page_index, x, y = location
+        self.current_page = page_index
+        self.active_drag_page = page_index
+        if tool == "edit_text":
+            self.start_wysiwyg_text_edit(x, y)
+            return
+        if tool == "text":
+            self.add_text_annotation(x, y)
+            return
+        if tool == "erase":
+            self.erase_annotation_at(x, y)
+            return
+        self.draw.start_x = x
+        self.draw.start_y = y
+        if tool == "ink":
+            self.draw.points = [(x, y)]
+        else:
+            cx = self.canvas.canvasx(event.x)
+            cy = self.canvas.canvasy(event.y)
+            self.draw.temp_item = self.canvas.create_rectangle(cx, cy, cx, cy, outline=self.active_color, width=2, dash=(4, 2))
+
+    def on_canvas_drag(self, event) -> None:
+        if self.doc is None:
+            return
+        tool = self.draw.tool
+        if tool == "pan":
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+            return
+        point = self.event_to_page_xy(event, self.active_drag_page)
+        if point is None:
+            return
+        x, y = point
+        if tool == "ink" and self.draw.points is not None:
+            last_x, last_y = self.draw.points[-1]
+            self.draw.points.append((x, y))
+            x0, y0, _, _ = self.displayed_pages.get(self.active_drag_page or self.current_page, (*self.page_origin, self.page_pixel_width, self.page_pixel_height))
+            self.canvas.create_line(
+                x0 + last_x * self.zoom,
+                y0 + last_y * self.zoom,
+                x0 + x * self.zoom,
+                y0 + y * self.zoom,
+                fill=self.active_color,
+                width=max(1, self.stroke_width.get()),
+                capstyle=tk.ROUND,
+                smooth=True,
+                tags=("temp-ink",),
+            )
+        elif self.draw.temp_item is not None and self.draw.start_x is not None and self.draw.start_y is not None:
+            x0, y0, _, _ = self.displayed_pages.get(self.active_drag_page or self.current_page, (*self.page_origin, self.page_pixel_width, self.page_pixel_height))
+            self.canvas.coords(
+                self.draw.temp_item,
+                x0 + self.draw.start_x * self.zoom,
+                y0 + self.draw.start_y * self.zoom,
+                x0 + x * self.zoom,
+                y0 + y * self.zoom,
+            )
+
+    def on_canvas_release(self, event) -> None:
+        if self.doc is None:
+            return
+        tool = self.draw.tool
+        if tool in ("pan", "edit_text", "text", "erase"):
+            return
+        point = self.event_to_page_xy(event, self.active_drag_page)
+        if point is None:
+            self.cleanup_temp_drawings()
+            return
+        x, y = point
+        if tool == "ink":
+            self.finish_ink()
+            return
+        if self.draw.start_x is None or self.draw.start_y is None:
+            self.cleanup_temp_drawings()
+            return
+        if abs((x - self.draw.start_x) * self.zoom) < MIN_DRAG_PIXELS or abs((y - self.draw.start_y) * self.zoom) < MIN_DRAG_PIXELS:
+            self.cleanup_temp_drawings()
+            return
+        rect = normalize_rect(self.draw.start_x, self.draw.start_y, x, y)
+        if tool == "highlight":
+            self.add_highlight_rect(rect)
+        elif tool == "rectangle":
+            self.add_rectangle_annotation(rect)
+        elif tool == "redact":
+            self.add_redaction_area(rect)
+        self.cleanup_temp_drawings()
+        self.render_page()
+        self.update_thumbnail_selection()
+
+    def cleanup_temp_drawings(self) -> None:
+        if self.draw.temp_item is not None:
+            self.canvas.delete(self.draw.temp_item)
+        self.canvas.delete("temp-ink")
+        self.active_drag_page = None
+        self.draw = DrawState(tool=self.tool_var.get())
+
+    def add_highlight_rect(self, rect: fitz.Rect) -> None:
+        page = self.doc.load_page(self.current_page)
+        annot = page.add_highlight_annot(rect)
+        if annot is None:
+            return
+        annot.set_colors(stroke=hex_to_rgb(self.active_color))
+        annot.update()
+        self.mark_dirty()
+        self.set_status("Added highlight.")
+
+    def add_rectangle_annotation(self, rect: fitz.Rect) -> None:
+        page = self.doc.load_page(self.current_page)
+        annot = page.add_rect_annot(rect)
+        annot.set_colors(stroke=hex_to_rgb(self.active_color))
+        annot.set_border(width=max(0.5, self.stroke_width.get()))
+        annot.update()
+        self.mark_dirty()
+        self.set_status("Added rectangle annotation.")
+
+    def add_redaction_area(self, rect: fitz.Rect) -> None:
+        page = self.doc.load_page(self.current_page)
+        annot = page.add_redact_annot(rect, text="", fill=(0, 0, 0))
+        annot.update()
+        self.mark_dirty()
+        self.set_status("Marked a redaction area. Use Apply Redactions to make it permanent.")
+
+    def add_text_annotation(self, x: float, y: float) -> None:
+        text = simpledialog.askstring("Text Box", "Text to place on the page:", parent=self.root)
+        if not text:
+            return
+        page = self.doc.load_page(self.current_page)
+        size = max(6.0, self.font_size.get())
+        width = max(180, min(page.rect.width - x, len(text) * size * 0.65 + 24))
+        height = max(size * 2.2, min(160, (text.count("\n") + 2) * size * 1.4))
+        rect = fitz.Rect(x, y, min(page.rect.width, x + width), min(page.rect.height, y + height))
+        annot = page.add_freetext_annot(
+            rect,
+            text,
+            fontsize=size,
+            fontname="helv",
+            text_color=hex_to_rgb(self.active_color),
+            fill_color=(1, 1, 1),
+            border_width=0.5,
+            opacity=0.95,
+        )
+        annot.update()
+        self.mark_dirty()
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status("Added text box.")
+
+    def finish_ink(self) -> None:
+        if self.doc is None or not self.draw.points or len(self.draw.points) < 2:
+            self.cleanup_temp_drawings()
+            return
+        page = self.doc.load_page(self.current_page)
+        handwriting = [[(x, y) for x, y in self.draw.points]]
+        annot = page.add_ink_annot(handwriting)
+        annot.set_colors(stroke=hex_to_rgb(self.active_color))
+        annot.set_border(width=max(0.5, self.stroke_width.get()))
+        annot.update()
+        self.mark_dirty()
+        self.cleanup_temp_drawings()
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status("Added ink annotation.")
+
+    def erase_annotation_at(self, x: float, y: float) -> None:
+        page = self.doc.load_page(self.current_page)
+        point = fitz.Point(x, y)
+        annots = list(page.annots() or [])
+        for annot in reversed(annots):
+            if annot.rect.contains(point):
+                page.delete_annot(annot)
+                self.mark_dirty()
+                self.render_page()
+                self.update_thumbnail_selection()
+                self.set_status("Deleted annotation.")
+                return
+        self.set_status("No annotation at that point.")
+
+    def rotate_page(self, degrees: int) -> None:
+        if not self._require_doc():
+            return
+        page = self.doc.load_page(self.current_page)
+        page.set_rotation((page.rotation + degrees) % 360)
+        self.mark_dirty()
+        self.render_page()
+        self.update_thumbnail_selection()
+        self.set_status("Rotated page.")
+
+    def move_page(self, direction: int) -> None:
+        if not self._require_doc():
+            return
+        target = self.current_page + direction
+        if target < 0 or target >= self.doc.page_count:
+            return
+        self.doc.move_page(self.current_page, target)
+        self.current_page = target
+        self.clear_search_results()
+        self.mark_dirty()
+        self.render_page()
+        self.render_thumbnails()
+        self.set_status("Moved page.")
+
+    def duplicate_page(self) -> None:
+        if not self._require_doc():
+            return
+        self.doc.copy_page(self.current_page, self.current_page + 1)
+        self.current_page += 1
+        self.clear_search_results()
+        self.mark_dirty()
+        self.render_page()
+        self.render_thumbnails()
+        self.set_status("Duplicated page.")
+
+    def delete_page(self) -> None:
+        if not self._require_doc():
+            return
+        if self.doc.page_count == 1:
+            messagebox.showwarning("Delete Page", "A PDF must keep at least one page.", parent=self.root)
+            return
+        if not messagebox.askyesno("Delete Page", f"Delete page {self.current_page + 1}?", parent=self.root):
+            return
+        self.doc.delete_page(self.current_page)
+        self.current_page = min(self.current_page, self.doc.page_count - 1)
+        self.clear_search_results()
+        self.mark_dirty()
+        self.render_page()
+        self.render_thumbnails()
+        self.set_status("Deleted page.")
+
+    def insert_pdf_pages(self) -> None:
+        if not self._require_doc():
+            return
+        path = filedialog.askopenfilename(
+            title="Insert PDF",
+            initialdir=self.last_open_dir,
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            source = fitz.open(path)
+            if source.needs_pass:
+                password = simpledialog.askstring("Password Required", "Enter the PDF password:", show="*", parent=self.root)
+                if not password or not source.authenticate(password):
+                    source.close()
+                    messagebox.showerror("Insert Failed", "The password was not accepted.", parent=self.root)
+                    return
+            self.doc.insert_pdf(source, start_at=self.current_page + 1)
+            inserted = source.page_count
+            source.close()
+            self.current_page += 1
+            self.clear_search_results()
+            self.mark_dirty()
+            self.render_page()
+            self.render_thumbnails()
+            self.set_status(f"Inserted {inserted} page(s).")
+        except Exception as exc:
+            messagebox.showerror("Insert Failed", f"Could not insert the PDF.\n\n{exc}", parent=self.root)
+
+    def extract_current_page(self) -> None:
+        if not self._require_doc():
+            return
+        default_name = f"page-{self.current_page + 1}.pdf"
+        path = filedialog.asksaveasfilename(
+            title="Extract Current Page",
+            initialdir=self.last_open_dir,
+            initialfile=default_name,
+            defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            out = fitz.open()
+            out.insert_pdf(self.doc, from_page=self.current_page, to_page=self.current_page)
+            out.save(path, garbage=4, deflate=True)
+            out.close()
+            self.set_status(f"Extracted page to {os.path.basename(path)}.")
+        except Exception as exc:
+            messagebox.showerror("Extract Failed", f"Could not extract the page.\n\n{exc}", parent=self.root)
+
+    def apply_redactions(self) -> None:
+        if not self._require_doc():
+            return
+        if not messagebox.askyesno(
+            "Apply Redactions",
+            "This permanently removes content inside all redaction areas in the document. Continue?",
+            parent=self.root,
+        ):
+            return
+        applied_pages = 0
+        try:
+            for page_index in range(self.doc.page_count):
+                page = self.doc.load_page(page_index)
+                if page.apply_redactions():
+                    applied_pages += 1
+            if applied_pages:
+                self.mark_dirty()
+                self.render_page()
+                self.update_thumbnail_selection()
+                self.set_status(f"Applied redactions on {applied_pages} page(s).")
+            else:
+                self.set_status("No redaction areas found.")
+        except Exception as exc:
+            messagebox.showerror("Redaction Failed", f"Could not apply redactions.\n\n{exc}", parent=self.root)
+
+    def on_mousewheel(self, event) -> None:
+        if self.doc is None:
+            return
+        ctrl = (event.state & 0x0004) != 0
+        shift = (event.state & 0x0001) != 0
+        if event.num == 4:
+            delta = 120
+        elif event.num == 5:
+            delta = -120
+        else:
+            delta = event.delta
+        if ctrl:
+            if delta > 0:
+                self.zoom_in()
+            else:
+                self.zoom_out()
+            return
+        if shift:
+            self.canvas.xview_scroll(-1 if delta > 0 else 1, "units")
+        else:
+            self.canvas.yview_scroll(-3 if delta > 0 else 3, "units")
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        return run_self_test()
+    root = tk.Tk()
+    app = PDFWorkbench(root)
+    try:
+        root.mainloop()
+    except Exception:
+        traceback.print_exc()
+        return 1
+    finally:
+        if app.doc is not None:
+            try:
+                app.doc.close()
+            except Exception:
+                pass
+    return 0
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        source = os.path.join(tmp, "source.pdf")
+        edited = os.path.join(tmp, "edited.pdf")
+
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=300)
+        page.insert_text((72, 72), "PDF Workbench self test secret", fontsize=14)
+        page.insert_text((72, 110), "redaction secret", fontsize=14)
+        doc.save(source)
+        doc.close()
+
+        doc = fitz.open(source)
+        page = doc[0]
+        span = page.get_text("dict")["blocks"][0]["lines"][0]["spans"][0]
+        target = TextEditTarget(
+            page_index=0,
+            rect=fitz.Rect(span["bbox"]),
+            text=span["text"],
+            font_size=float(span["size"]),
+            fontname=builtin_font_name(span["font"]),
+            color=int_to_rgb(span["color"]),
+        )
+        assert replace_text_target(doc, target, "PDF Workbench self test replaced text")
+        page = doc[0]
+        annot = page.add_rect_annot(normalize_rect(70, 55, 250, 85))
+        annot.set_colors(stroke=hex_to_rgb("#336699"))
+        annot.update()
+        ink = page.add_ink_annot([[(20, 120), (80, 140), (140, 115)]])
+        ink.set_colors(stroke=hex_to_rgb("#dd3333"))
+        ink.set_border(width=2)
+        ink.update()
+        redact = page.add_redact_annot(fitz.Rect(72, 92, 178, 118), fill=(0, 0, 0))
+        redact.update()
+        page.apply_redactions()
+        doc.save(edited, garbage=4, deflate=True)
+        doc.close()
+
+        reopened = fitz.open(edited)
+        assert reopened.page_count == 1
+        assert "replaced text" in reopened[0].get_text("text")
+        assert "secret" not in reopened[0].get_text("text")
+        reopened.close()
+    print("PDF Workbench self-test passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
