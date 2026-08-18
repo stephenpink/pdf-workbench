@@ -18,21 +18,38 @@ python .\pdf_workbench.py "C:\path\to\file.pdf"
 
 ## Current Features
 
-- Open password-protected PDFs, with a recent-files menu and per-document memory of your last page, zoom, and view mode.
-- View pages with zoom (anchored at the mouse pointer), fit-width, fit-page, actual size, lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
-- Scrolling past the bottom or top edge of a page flips to the next or previous page, so a document reads continuously with the mouse wheel or Space.
+### Reading
+- Single-page, continuous-scroll, or two-page book/spread view. In spread view, PDF page 1 appears on the right opposite a blank page.
+- Zoom anchored at the mouse pointer, fit-width, fit-page, actual size, lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
+- In single/spread view, scrolling past the bottom or top edge of a page flips to the next or previous page; continuous view scrolls the whole document naturally.
+- Clickable links: internal links jump to their page, web links open in your browser after confirmation; the cursor and status bar show link targets on hover.
+- Night mode: inverted page rendering for low-light reading.
 - Outline tab beside the Pages thumbnails: the PDF's bookmarks as a clickable tree.
-- Use single-page or two-page book/spread view. In spread view, PDF page 1 appears on the right opposite a blank page.
-- Search text, jump between matches (the view scrolls to the active match), copy page text, and highlight matches.
+- Search text, jump between matches (the view scrolls to the active match), and a Search tab listing every match with context — click a result to jump to it.
+- Open password-protected PDFs, with a recent-files menu and per-document memory of your last page, zoom, and view mode.
+
+### Editing and annotation
+- Undo/Redo for document changes (annotations, edits, redactions, page operations, form fills).
+- Fill PDF forms: click a form field with the Pan tool to type into text fields, toggle checkboxes, pick radio buttons, and choose from dropdowns. Field outlines can be toggled in the View menu.
 - Select Text tool: drag a box over the page and the text inside is copied to the clipboard.
-- Undo/Redo for document changes (annotations, edits, redactions, page operations).
 - WYSIWYG text edit mode for replacing existing visible text blocks in-place.
-- Add highlight, free text, ink, rectangle, and redaction annotations.
-- Erase annotations by clicking them with the Erase tool.
+- Add highlight, free text, ink, rectangle, and redaction annotations; erase annotations by clicking them.
+- Place an image stamp (for example a signature PNG) anywhere on a page.
 - Apply real redactions through PyMuPDF after marking redaction areas.
-- Rotate (one page or all), move, duplicate, delete, and insert pages; extract any page range (for example `2-5, 8`) to a new PDF.
+
+### Scans
+- Scan Cleanup: CamScanner-style page flattening. Auto-detects the document corners in a photographed or skewed scan (drag the corners to adjust), perspective-corrects it to a flat page, and cleans it up (black & white, grayscale, or color enhancement). Apply to one page or the whole document.
+- Make Searchable Copy (OCR): renders each page and adds a hidden text layer via Tesseract, so scanned PDFs become searchable (requires Tesseract language data; auto-detected if installed).
+- Insert an image (photo/scan) as a new PDF page.
+- Save Reduced Size Copy: downsamples oversized embedded images and rewrites the file.
+
+### Organizing
+- Rotate (one page or all), move, duplicate, delete, and insert pages; drag thumbnails to reorder pages.
+- Extract any page range (for example `2-5, 8`) to a new PDF.
+- Combine several PDFs into a new file; split a PDF every N pages or at top-level bookmarks.
+- Document Properties editor (title, author, subject, keywords).
 - Right-click the page for common page and view actions.
-- Save in place or save as a new PDF. Window size, panel layout, and annotation color are remembered between sessions (settings live in `%APPDATA%\PDF Workbench`).
+- Save in place or save as a new PDF. Window size, panel layout, night mode, and annotation color are remembered between sessions (settings live in `%APPDATA%\PDF Workbench`).
 
 ## Shortcuts
 
