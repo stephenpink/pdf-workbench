@@ -22,12 +22,16 @@ APP_NAME = "PDF Workbench"
 MIN_DRAG_PIXELS = 4
 APP_ICON_RELATIVE_PATH = os.path.join("assets", "pdf_workbench.ico")
 PAGE_RENDER_CACHE_LIMIT = 12
+PAGE_RENDER_CACHE_BYTES = 96 * 1024 * 1024
+PAGE_PREFETCH_MAX_BYTES = 16 * 1024 * 1024
 PAGE_PREFETCH_RADIUS = 1
 CONTINUOUS_PAGE_GAP = 18
 VIEWER_BG_DAY = "#73777d"
 VIEWER_BG_NIGHT = "#1d2024"
 THUMBNAIL_CACHE_LIMIT = 96
 THUMBNAIL_BATCH_SIZE = 8
+THUMBNAIL_ROW_HEIGHT = 200
+THUMBNAIL_OVERSCAN = 2
 ZOOM_MIN = 0.25
 ZOOM_MAX = 5.0
 MAX_RECENT_FILES = 10
@@ -526,6 +530,7 @@ class PDFWorkbench:
         self.root.minsize(980, 680)
 
         self.doc: fitz.Document | None = None
+        self._document_password = ""
         self.path: str | None = None
         self.current_page = 0
         self.zoom = 1.25
@@ -584,8 +589,10 @@ class PDFWorkbench:
         self.pending_stamp_path: str | None = None
         self._page_sizes_cache: tuple[tuple[int, int], list[tuple[float, float]]] | None = None
         self._cont_offsets: list[float] = []
+        self._cont_layout_cache: tuple | None = None
         self._cont_total_height = 1.0
         self._cont_visible_sig: tuple | None = None
+        self._cont_navigation: tuple[float, int] | None = None
         self._cont_job: str | None = None
         self._pan_press_xy: tuple[int, int] | None = None
         self._hover_active = False
@@ -749,6 +756,14 @@ class PDFWorkbench:
         self._toolbar_button(toolbar, "Pages", self.toggle_thumbnails_panel).pack(side=tk.LEFT, padx=3, pady=6)
         self._toolbar_button(toolbar, "Tools", self.toggle_tools_panel).pack(side=tk.LEFT, padx=3, pady=6)
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
+        for label, mode in (("Single", "single"), ("Scroll", "continuous"), ("Spread", "spread")):
+            ttk.Radiobutton(
+                toolbar, text=label, value=mode, variable=self.view_mode,
+                command=self.apply_view_mode_change, style="Toolbutton",
+            ).pack(side=tk.LEFT, padx=1, pady=6)
+
+        toolbar = ttk.Frame(self.root, style="Toolbar.TFrame")
+        toolbar.pack(side=tk.TOP, fill=tk.X, padx=(6, 0))
 
         self._toolbar_button(toolbar, "<", self.previous_page, width=3).pack(side=tk.LEFT, padx=2, pady=6)
         self.page_entry = ttk.Entry(toolbar, width=6, textvariable=self.page_text)
@@ -764,8 +779,6 @@ class PDFWorkbench:
         ttk.Label(toolbar, textvariable=self.zoom_text, width=6, anchor=tk.CENTER).pack(side=tk.LEFT, padx=2)
         self._toolbar_button(toolbar, "+", self.zoom_in, width=3).pack(side=tk.LEFT, padx=2, pady=6)
         self._toolbar_button(toolbar, "Fit", self.fit_width).pack(side=tk.LEFT, padx=3, pady=6)
-        self._toolbar_button(toolbar, "Scroll", self.toggle_continuous_mode).pack(side=tk.LEFT, padx=3, pady=6)
-        self._toolbar_button(toolbar, "Spread", self.toggle_spread_mode).pack(side=tk.LEFT, padx=3, pady=6)
 
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=6)
         ttk.Label(toolbar, text="Find").pack(side=tk.LEFT, padx=(4, 2))
@@ -786,6 +799,7 @@ class PDFWorkbench:
         self.left_tabs = ttk.Notebook(left)
         self.left_tabs.pack(fill=tk.BOTH, expand=True, padx=2, pady=(6, 2))
         thumbs_tab = ttk.Frame(self.left_tabs, style="Side.TFrame")
+        self.thumbs_tab = thumbs_tab
         outline_tab = ttk.Frame(self.left_tabs, style="Side.TFrame")
         search_tab = ttk.Frame(self.left_tabs, style="Side.TFrame")
         self.left_tabs.add(thumbs_tab, text="Pages")
@@ -819,15 +833,13 @@ class PDFWorkbench:
         search_results_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.search_results_tree.bind("<<TreeviewSelect>>", self.on_search_result_select)
 
-        self.thumb_canvas = tk.Canvas(thumbs_tab, width=182, highlightthickness=0, background="#f7f8fa")
+        self.thumb_canvas = tk.Canvas(thumbs_tab, width=182, highlightthickness=0, background="#f7f8fa", yscrollincrement=24)
         self.thumb_scroll = ttk.Scrollbar(thumbs_tab, orient=tk.VERTICAL, command=self.on_thumbnail_yview)
-        self.thumb_frame = ttk.Frame(self.thumb_canvas, style="Side.TFrame")
-        self.thumb_frame.bind("<Configure>", self.on_thumbnail_frame_configure)
         self.thumb_canvas.bind("<Configure>", lambda _event: self.schedule_thumbnail_render())
+        self.left_tabs.bind("<<NotebookTabChanged>>", lambda _event: self.schedule_thumbnail_render())
         self.thumb_canvas.bind("<MouseWheel>", self.on_thumbnail_mousewheel)
         self.thumb_canvas.bind("<Button-4>", self.on_thumbnail_mousewheel)
         self.thumb_canvas.bind("<Button-5>", self.on_thumbnail_mousewheel)
-        self.thumb_canvas.create_window((0, 0), window=self.thumb_frame, anchor=tk.NW)
         self.thumb_canvas.configure(yscrollcommand=self.thumb_scroll.set)
         self.thumb_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.thumb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -849,7 +861,17 @@ class PDFWorkbench:
         right = ttk.Frame(main, style="Side.TFrame", width=265)
         self.right_panel = right
         right.pack_propagate(False)
-        self._build_tools_panel(right)
+        self.tools_canvas = tk.Canvas(right, highlightthickness=0, background="#f7f8fa", yscrollincrement=24)
+        tools_scroll = ttk.Scrollbar(right, orient=tk.VERTICAL, command=self.tools_canvas.yview)
+        self.tools_canvas.configure(yscrollcommand=tools_scroll.set)
+        tools_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tools_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.tools_content = ttk.Frame(self.tools_canvas, style="Side.TFrame")
+        tools_window = self.tools_canvas.create_window((0, 0), window=self.tools_content, anchor=tk.NW)
+        self.tools_content.bind("<Configure>", lambda _event: self.tools_canvas.configure(scrollregion=self.tools_canvas.bbox("all")))
+        self.tools_canvas.bind("<Configure>", lambda event: self.tools_canvas.itemconfigure(tools_window, width=event.width))
+        self._build_tools_panel(self.tools_content)
+        self._bind_tools_scroll(self.tools_canvas)
         main.add(right, weight=0)
 
         status = ttk.Label(self.root, textvariable=self.status_text, style="Status.TLabel", anchor=tk.W)
@@ -955,15 +977,18 @@ class PDFWorkbench:
         page_frame.columnconfigure(0, weight=1)
         page_frame.columnconfigure(1, weight=1)
 
-        help_text = (
-            "Drag on the page for select text, highlight, ink, box, or redaction. "
-            "Click Edit Text on existing PDF text to change it in place. "
-            "Redactions are only permanent after Apply Redactions. Ctrl+Z undoes document changes."
-        )
-        ttk.Label(parent, text=help_text, wraplength=225, justify=tk.LEFT).pack(fill=tk.X, padx=12, pady=(4, 10))
+    def _bind_tools_scroll(self, widget: tk.Widget) -> None:
+        if not isinstance(widget, (tk.Spinbox, ttk.Spinbox)):
+            widget.bind("<MouseWheel>", self.on_tools_mousewheel)
+        for child in widget.winfo_children():
+            self._bind_tools_scroll(child)
+
+    def on_tools_mousewheel(self, event) -> str:
+        self.tools_canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
+        return "break"
 
     def _toolbar_button(self, parent: tk.Widget, text: str, command, width: int | None = None) -> ttk.Button:
-        kwargs = {"text": text, "command": command}
+        kwargs = {"text": text, "command": command, "width": max(4, len(text) + 1)}
         if width is not None:
             kwargs["width"] = width
         return ttk.Button(parent, **kwargs)
@@ -972,6 +997,7 @@ class PDFWorkbench:
         if self.left_panel_visible:
             self.main_pane.forget(self.left_panel)
             self.left_panel_visible = False
+            self.cancel_thumbnail_job()
             self.set_status("Thumbnails panel hidden.")
         else:
             self.main_pane.insert(0, self.left_panel, weight=0)
@@ -1045,15 +1071,15 @@ class PDFWorkbench:
         self.root.bind("<End>", lambda _event: None if self._keyboard_nav_blocked() else self.go_to_last_page())
         self.root.bind("<space>", self.on_space)
         self.root.bind("<Shift-space>", lambda event: self.on_space(event, reverse=True))
-        self.root.bind_all("<Prior>", lambda _event: self.previous_page())
-        self.root.bind_all("<Next>", lambda _event: self.next_page())
+        self.root.bind("<Prior>", lambda _event: None if self._typing_focus() else self.previous_page())
+        self.root.bind("<Next>", lambda _event: None if self._typing_focus() else self.next_page())
 
     def _typing_focus(self) -> bool:
         try:
             widget = self.root.focus_get()
         except (KeyError, tk.TclError):
             return True
-        return isinstance(widget, (tk.Entry, tk.Text, tk.Spinbox, tk.Listbox))
+        return isinstance(widget, (tk.Entry, ttk.Entry, tk.Text, tk.Spinbox, ttk.Spinbox, tk.Listbox))
 
     def _keyboard_nav_blocked(self) -> bool:
         if self._typing_focus():
@@ -1162,6 +1188,8 @@ class PDFWorkbench:
         self.search_hits.clear()
         self.search_query_cache = ""
         self.active_hit = -1
+        self.search_results_tree.delete(*self.search_results_tree.get_children())
+        self.search_results_summary.set("")
 
     def cancel_thumbnail_job(self) -> None:
         if self.thumbnail_job is not None:
@@ -1187,7 +1215,7 @@ class PDFWorkbench:
         for slot in self.thumbnail_slots.values():
             label = slot.get("thumb")
             if isinstance(label, (tk.Label, tk.Button)):
-                label.configure(image="", text="...", width=16, height=8)
+                label.configure(image="", text="...")
             slot.pop("photo", None)
 
     def reset_render_caches(self) -> None:
@@ -1196,12 +1224,18 @@ class PDFWorkbench:
         self.render_revision += 1
         self.page_render_cache.clear()
         self.thumbnail_cache.clear()
-        self.thumbnail_slots.clear()
+        self._clear_thumbnail_slots()
         self.thumbnail_images.clear()
         self._page_links_cache.clear()
         self._widget_rects_cache.clear()
         self._page_sizes_cache = None
+        self._cont_layout_cache = None
+        self._cont_offsets = []
         self._cont_visible_sig = None
+        self._cont_navigation = None
+        if self._cont_job is not None:
+            self.root.after_cancel(self._cont_job)
+            self._cont_job = None
 
     def confirm_discard_changes(self) -> bool:
         if not self.dirty:
@@ -1231,6 +1265,7 @@ class PDFWorkbench:
     def open_path(self, path: str) -> None:
         try:
             doc = fitz.open(path)
+            password = ""
             if doc.needs_pass:
                 password = simpledialog.askstring("Password Required", "Enter the PDF password:", show="*", parent=self.root)
                 if password is None:
@@ -1244,6 +1279,7 @@ class PDFWorkbench:
                 self.remember_file_state()
                 self.doc.close()
             self.doc = doc
+            self._document_password = password
             self.path = os.path.abspath(path)
             self.last_open_dir = os.path.dirname(self.path)
             self.current_page = 0
@@ -1252,14 +1288,18 @@ class PDFWorkbench:
             self.redo_stack.clear()
             self.reset_render_caches()
             self.clear_search_results()
+            self.search_text.set("")
             self.root.update_idletasks()
-            if self.apply_file_state():
-                self.render_page()
-            else:
-                self.fit_width()
             self.canvas.yview_moveto(0.0)
             self.canvas.xview_moveto(0.0)
+            if self.apply_file_state():
+                state = self.file_states[self._file_state_key(self.path)]
+                self.go_to_page(self.current_page)
+                self.restore_scroll_state(state)
+            else:
+                self.fit_width()
             self.render_thumbnails()
+            self.update_thumbnail_selection(reveal=True)
             self.populate_outline()
             self.add_recent_file(self.path)
             self.save_settings()
@@ -1290,46 +1330,58 @@ class PDFWorkbench:
         )
         if not path:
             return False
-        if self.path and os.path.abspath(path) == os.path.abspath(self.path):
-            return self._save_to_original_path()
-        try:
-            self.doc.save(path, garbage=4, deflate=True)
-            self.path = path
-            self.last_open_dir = os.path.dirname(path)
-            self.dirty = False
-            self._update_actions()
-            self.set_status(f"Saved {os.path.basename(path)}.")
-            return True
-        except Exception as exc:
-            messagebox.showerror("Save Failed", f"Could not save the PDF.\n\n{exc}", parent=self.root)
-            return False
+        return self._save_to_path(path)
 
     def _save_to_original_path(self) -> bool:
         assert self.doc is not None and self.path is not None
-        directory = os.path.dirname(self.path)
-        fd, temp_path = tempfile.mkstemp(prefix=".pdf-workbench-", suffix=".pdf", dir=directory)
-        os.close(fd)
+        return self._save_to_path(self.path)
+
+    def _open_snapshot(self, data: bytes) -> fitz.Document:
+        doc = fitz.open(stream=data, filetype="pdf")
+        if doc.needs_pass and not doc.authenticate(self._document_password):
+            doc.close()
+            raise ValueError("Could not unlock the document copy.")
+        return doc
+
+    def _save_to_path(self, path: str) -> bool:
+        assert self.doc is not None
+        path = os.path.abspath(path)
+        temp_path = None
         try:
-            self.doc.save(temp_path, garbage=4, deflate=True)
-            page_number = self.current_page
-            self.doc.close()
-            os.replace(temp_path, self.path)
-            self.doc = fitz.open(self.path)
-            self.current_page = min(page_number, self.doc.page_count - 1)
-            self.dirty = False
-            self.reset_render_caches()
-            self.render_page()
-            self.render_thumbnails()
-            self.set_status(f"Saved {os.path.basename(self.path)}.")
-            return True
+            fd, temp_path = tempfile.mkstemp(prefix=".pdf-workbench-", suffix=".pdf", dir=os.path.dirname(path))
+            os.close(fd)
+            self.doc.save(temp_path, garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+            with fitz.open(temp_path) as check:
+                if check.needs_pass and not check.authenticate(self._document_password):
+                    raise ValueError("Could not verify the saved PDF password.")
+                if check.page_count != self.doc.page_count:
+                    raise ValueError("The saved PDF has an unexpected page count.")
+            # Windows cannot replace a file held by MuPDF. Keep an editable,
+            # authenticated copy alive before releasing the original handle.
+            if self.doc.name and self._file_state_key(self.doc.name) == self._file_state_key(path):
+                detached = self._open_snapshot(self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP))
+                self.doc.close()
+                self.doc = detached
+            with open(temp_path, "rb+") as handle:
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
         except Exception as exc:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
-            messagebox.showerror("Save Failed", f"Could not save the PDF.\n\n{exc}", parent=self.root)
+            messagebox.showerror("Save Failed", f"Could not save the PDF. Your edits are still open; retry Save or use Save As.\n\n{exc}", parent=self.root)
             return False
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+        self.path = path
+        self.last_open_dir = os.path.dirname(path)
+        self.dirty = False
+        self._update_actions()
+        self.add_recent_file(path)
+        self.save_settings()
+        self.set_status(f"Saved {os.path.basename(path)}.")
+        return True
 
     def close(self) -> None:
         if not self.confirm_discard_changes():
@@ -1361,7 +1413,16 @@ class PDFWorkbench:
             "page": self.current_page,
             "zoom": round(self.zoom, 4),
             "view": self.view_mode.get(),
+            "scroll_x": self.canvas.xview()[0],
+            "scroll_y": self.canvas.yview()[0],
         }
+        if self.view_mode.get() == "continuous" and self._cont_offsets:
+            top = self.canvas.canvasy(0)
+            page = self._continuous_page_at(top)
+            self.file_states[key].update(
+                scroll_page=page,
+                scroll_offset=(top - self._cont_offsets[page]) / self.zoom,
+            )
         while len(self.file_states) > MAX_FILE_STATES:
             self.file_states.pop(next(iter(self.file_states)))
 
@@ -1376,9 +1437,32 @@ class PDFWorkbench:
             self.zoom = clamp_zoom(float(state.get("zoom", self.zoom)))
         except (TypeError, ValueError):
             return False
-        if state.get("view") in ("single", "spread"):
+        if state.get("view") in ("single", "spread", "continuous"):
             self.view_mode.set(state["view"])
         return True
+
+    def restore_scroll_state(self, state: dict) -> None:
+        try:
+            x = float(state.get("scroll_x", 0))
+            y = float(state.get("scroll_y", 0))
+            if not math.isfinite(x) or not math.isfinite(y):
+                return
+            self.canvas.xview_moveto(max(0, min(1, x)))
+            if self.view_mode.get() == "continuous":
+                if "scroll_page" not in state:
+                    return
+                page = max(0, min(len(self._cont_offsets) - 1, int(state["scroll_page"])))
+                offset = float(state.get("scroll_offset", 0))
+                if not math.isfinite(offset):
+                    return
+                height = self._page_sizes_points()[page][1]
+                offset = max(-CONTINUOUS_PAGE_GAP / self.zoom, min(height, offset))
+                y = (self._cont_offsets[page] + offset * self.zoom) / self._cont_total_height
+            self.canvas.yview_moveto(max(0, min(1, y)))
+            if self.view_mode.get() == "continuous":
+                self.render_page()
+        except (TypeError, ValueError, OverflowError):
+            return
 
     def save_settings(self) -> None:
         self.remember_file_state()
@@ -1439,7 +1523,7 @@ class PDFWorkbench:
         if self.doc is None:
             return False
         try:
-            data = self.doc.tobytes()
+            data = self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP)
         except Exception:
             self.undo_stack.clear()
             self.redo_stack.clear()
@@ -1464,7 +1548,7 @@ class PDFWorkbench:
             self.set_status("Nothing to undo.")
             return
         try:
-            current = self.doc.tobytes()
+            current = self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP)
         except Exception as exc:
             self.set_status(f"Undo failed: {exc}")
             return
@@ -1477,7 +1561,7 @@ class PDFWorkbench:
             self.set_status("Nothing to redo.")
             return
         try:
-            current = self.doc.tobytes()
+            current = self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP)
         except Exception as exc:
             self.set_status(f"Redo failed: {exc}")
             return
@@ -1488,41 +1572,54 @@ class PDFWorkbench:
     def _restore_snapshot(self, data: bytes) -> None:
         self.destroy_text_editor()
         page_number = self.current_page
+        restored = self._open_snapshot(data)
         if self.doc is not None:
             self.doc.close()
-        self.doc = fitz.open(stream=data, filetype="pdf")
+        self.doc = restored
         self.current_page = max(0, min(page_number, self.doc.page_count - 1))
         self.dirty = True
         self.clear_search_results()
         self.reset_render_caches()
-        self.render_page()
+        self.go_to_page(self.current_page)
         self.render_thumbnails()
         self.populate_outline()
+
+    @property
+    def page_render_cache_bytes(self) -> int:
+        # Tk stores display pixels as four bytes, independently of the RGB input.
+        return sum(width * height * 4 for _, width, height in self.page_render_cache.values())
 
     def get_page_render(self, page_index: int, zoom: float) -> tuple[ImageTk.PhotoImage, int, int]:
         assert self.doc is not None
         zoom_key = int(round(zoom * 1000))
         cache_key = (self.render_revision, page_index, zoom_key)
         cached = self.page_render_cache.get(cache_key)
-        if cached is None:
-            page = self.doc.load_page(page_index)
-            matrix = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
-            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            if self.night_mode.get():
-                image = ImageOps.invert(image)
-            photo = ImageTk.PhotoImage(image)
-            cached = (photo, pix.width, pix.height)
-            self.page_render_cache[cache_key] = cached
-        self.page_render_cache.move_to_end(cache_key)
-        while len(self.page_render_cache) > PAGE_RENDER_CACHE_LIMIT:
+        if cached is not None:
+            self.page_render_cache.move_to_end(cache_key)
+            return cached
+        page = self.doc.load_page(page_index)
+        matrix = fitz.Matrix(zoom, zoom)
+        pixel_rect = (page.rect * matrix).irect
+        estimated_bytes = pixel_rect.width * pixel_rect.height * 4
+        while self.page_render_cache and (
+            len(self.page_render_cache) >= PAGE_RENDER_CACHE_LIMIT
+            or self.page_render_cache_bytes + estimated_bytes > PAGE_RENDER_CACHE_BYTES
+        ):
             self.page_render_cache.popitem(last=False)
+        pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
+        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        if self.night_mode.get():
+            image = ImageOps.invert(image)
+        photo = ImageTk.PhotoImage(image)
+        cached = (photo, pix.width, pix.height)
+        if pix.width * pix.height * 4 <= PAGE_RENDER_CACHE_BYTES:
+            self.page_render_cache[cache_key] = cached
         return cached
 
     def schedule_page_prefetch(self) -> None:
-        if self.doc is None:
-            return
         self.cancel_page_prefetch_job()
+        if self.doc is None or self.view_mode.get() == "continuous":
+            return
         self.page_prefetch_job = self.root.after(90, self.prefetch_adjacent_pages)
 
     def prefetch_adjacent_pages(self) -> None:
@@ -1531,8 +1628,9 @@ class PDFWorkbench:
             return
         zoom_key = int(round(self.zoom * 1000))
         candidates: list[int] = []
+        visible = sorted(self.displayed_pages) or [self.current_page]
         for offset in range(1, PAGE_PREFETCH_RADIUS + 1):
-            candidates.extend([self.current_page + offset, self.current_page - offset])
+            candidates.extend([visible[-1] + offset, visible[0] - offset])
         for page_index in candidates:
             if page_index < 0 or page_index >= self.doc.page_count:
                 continue
@@ -1540,9 +1638,14 @@ class PDFWorkbench:
             if cache_key in self.page_render_cache:
                 continue
             try:
+                rect = (self.doc.load_page(page_index).rect * fitz.Matrix(self.zoom, self.zoom)).irect
+                size = rect.width * rect.height * 4
+                if size > PAGE_PREFETCH_MAX_BYTES or self.page_render_cache_bytes + size > PAGE_RENDER_CACHE_BYTES:
+                    continue
                 self.get_page_render(page_index, self.zoom)
             except Exception:
                 return
+            self.page_prefetch_job = self.root.after(90, self.prefetch_adjacent_pages)
             break
 
     def render_page(self) -> None:
@@ -1558,6 +1661,7 @@ class PDFWorkbench:
             self.canvas.delete("all")
             self.displayed_pages.clear()
             self.page_photos.clear()
+            self.page_photo = None
             mode = self.view_mode.get()
             if mode == "spread":
                 self.render_spread_pages()
@@ -1599,7 +1703,8 @@ class PDFWorkbench:
         reference_page = right_page if right_page is not None else left_page
         reference_width = reference_height = 0
         if reference_page is not None:
-            _, reference_width, reference_height = self.get_page_render(reference_page, self.zoom)
+            rect = (self.doc.load_page(reference_page).rect * fitz.Matrix(self.zoom, self.zoom)).irect
+            reference_width, reference_height = rect.width, rect.height
 
         for page_index in (left_page, right_page):
             if page_index is None:
@@ -1654,6 +1759,9 @@ class PDFWorkbench:
         return sizes
 
     def _continuous_layout(self) -> tuple[list[float], float, float]:
+        key = (self.render_revision, self.zoom, self.doc.page_count)
+        if self._cont_layout_cache is not None and self._cont_layout_cache[0] == key:
+            return self._cont_layout_cache[1]
         sizes = self._page_sizes_points()
         x0, y0 = self.page_origin
         offsets: list[float] = []
@@ -1664,7 +1772,15 @@ class PDFWorkbench:
             cursor += height * self.zoom + CONTINUOUS_PAGE_GAP
             max_width = max(max_width, width * self.zoom)
         total_height = cursor - CONTINUOUS_PAGE_GAP + y0
-        return offsets, max_width, total_height
+        layout = (offsets, max_width, total_height)
+        self._cont_layout_cache = (key, layout)
+        return layout
+
+    def _prepare_continuous_view(self) -> None:
+        offsets, max_width, total_height = self._continuous_layout()
+        self._cont_offsets = offsets
+        self._cont_total_height = max(1.0, total_height)
+        self.canvas.configure(scrollregion=(0, 0, max_width + 2 * self.page_origin[0], self._cont_total_height))
 
     def render_continuous_pages(self) -> None:
         assert self.doc is not None
@@ -1728,13 +1844,16 @@ class PDFWorkbench:
             return
         if self.text_editor is not None or self.form_editor is not None:
             return
-        middle = self.canvas.canvasy(max(1, self.canvas.winfo_height()) // 2)
-        page_at_middle = self._continuous_page_at(middle)
-        if page_at_middle != self.current_page:
-            self.current_page = page_at_middle
-            self._update_actions()
-            self.update_thumbnail_selection()
         visible_top = self.canvas.canvasy(0)
+        if self._cont_navigation is not None and abs(visible_top - self._cont_navigation[0]) < 1:
+            reading_page = self._cont_navigation[1]
+        else:
+            self._cont_navigation = None
+            reading_page = self._continuous_page_at(visible_top + 10)
+        if reading_page != self.current_page:
+            self.current_page = reading_page
+            self._update_actions()
+            self.update_thumbnail_selection(reveal=True)
         view_height = max(1, self.canvas.winfo_height())
         needs_render = self._cont_visible_sig is None
         if not needs_render:
@@ -1753,22 +1872,34 @@ class PDFWorkbench:
 
     def render_thumbnails(self) -> None:
         self.cancel_thumbnail_job()
-        for child in self.thumb_frame.winfo_children():
-            child.destroy()
+        self._clear_thumbnail_slots()
+        self._thumb_drag = None
+        count = self.doc.page_count if self.doc is not None else 0
+        self.thumb_canvas.configure(scrollregion=(0, 0, 1, count * THUMBNAIL_ROW_HEIGHT))
+        self.schedule_thumbnail_render(delay=1)
+
+    def _clear_thumbnail_slots(self) -> None:
+        for slot in self.thumbnail_slots.values():
+            self.thumb_canvas.delete(slot["window"])
+            slot["frame"].destroy()
         self.thumbnail_slots.clear()
-        if self.doc is None:
-            return
-        max_pages = self.doc.page_count
-        for page_index in range(max_pages):
-            frame = tk.Frame(self.thumb_frame, background="#f7f8fa", padx=5, pady=5)
+
+    def _sync_thumbnail_slots(self, visible: set[int]) -> None:
+        for page_index in set(self.thumbnail_slots) - visible:
+            slot = self.thumbnail_slots.pop(page_index)
+            self.thumb_canvas.delete(slot["window"])
+            slot["frame"].destroy()
+        width = max(140, self.thumb_canvas.winfo_width() - 16)
+        for slot in self.thumbnail_slots.values():
+            self.thumb_canvas.itemconfigure(slot["window"], width=width)
+        for page_index in sorted(visible - self.thumbnail_slots.keys()):
+            frame = tk.Frame(self.thumb_canvas, background="#f7f8fa")
             border = "#1c6fb8" if page_index == self.current_page else "#c5cbd3"
             thumb = tk.Label(
                 frame,
                 text="...",
                 background="#ffffff",
                 foreground="#6b7280",
-                width=16,
-                height=8,
                 borderwidth=2,
                 relief=tk.SOLID,
                 highlightbackground=border,
@@ -1778,10 +1909,13 @@ class PDFWorkbench:
                 takefocus=False,
             )
             text = tk.Label(frame, text=str(page_index + 1), background="#f7f8fa", foreground="#24272c")
-            thumb.pack()
-            text.pack(pady=(2, 0))
-            frame.pack(fill=tk.X, padx=10, pady=4)
-            self.thumbnail_slots[page_index] = {"frame": frame, "thumb": thumb, "text": text}
+            thumb.place(relx=0.5, y=6, anchor=tk.N, width=128, height=168)
+            text.place(relx=0.5, y=176, anchor=tk.N, width=80, height=22)
+            window = self.thumb_canvas.create_window(
+                (8, page_index * THUMBNAIL_ROW_HEIGHT), window=frame,
+                anchor=tk.NW, width=width, height=THUMBNAIL_ROW_HEIGHT,
+            )
+            self.thumbnail_slots[page_index] = {"frame": frame, "thumb": thumb, "text": text, "window": window}
             for widget in (frame, text):
                 widget.configure(cursor="hand2")
             for widget in (frame, thumb, text):
@@ -1792,12 +1926,6 @@ class PDFWorkbench:
                 widget.bind("<MouseWheel>", self.on_thumbnail_mousewheel)
                 widget.bind("<Button-4>", self.on_thumbnail_mousewheel)
                 widget.bind("<Button-5>", self.on_thumbnail_mousewheel)
-        self.update_thumbnail_selection()
-        self.schedule_thumbnail_render(delay=1)
-
-    def on_thumbnail_frame_configure(self, _event=None) -> None:
-        self.thumb_canvas.configure(scrollregion=self.thumb_canvas.bbox("all"))
-        self.schedule_thumbnail_render()
 
     def on_thumbnail_yview(self, *args) -> None:
         self.thumb_canvas.yview(*args)
@@ -1815,38 +1943,32 @@ class PDFWorkbench:
         return "break"
 
     def schedule_thumbnail_render(self, delay: int = 30) -> None:
-        if self.doc is None or not self.thumbnail_slots:
-            return
         self.cancel_thumbnail_job()
+        if not self._thumbnails_active():
+            return
         self.thumbnail_job = self.root.after(delay, self.render_visible_thumbnails)
+
+    def _thumbnails_active(self) -> bool:
+        return self.doc is not None and self.left_panel_visible and self.left_tabs.select() == str(self.thumbs_tab)
 
     def visible_thumbnail_indices(self) -> set[int]:
         if self.doc is None:
             return set()
-        canvas_top = self.thumb_canvas.canvasy(0)
-        canvas_bottom = canvas_top + max(1, self.thumb_canvas.winfo_height())
-        preload_top = canvas_top - 450
-        preload_bottom = canvas_bottom + 650
-        visible: set[int] = set()
-        for page_index, slot in self.thumbnail_slots.items():
-            frame = slot.get("frame")
-            if not isinstance(frame, tk.Frame):
-                continue
-            y0 = frame.winfo_y()
-            y1 = y0 + max(1, frame.winfo_height())
-            if y1 >= preload_top and y0 <= preload_bottom:
-                visible.add(page_index)
-        if not visible:
-            visible.update(range(min(self.doc.page_count, 12)))
-        for page_index in range(max(0, self.current_page - 2), min(self.doc.page_count, self.current_page + 3)):
-            visible.add(page_index)
+        top = max(0, self.thumb_canvas.canvasy(0))
+        bottom = top + max(1, self.thumb_canvas.winfo_height())
+        first = max(0, int(top // THUMBNAIL_ROW_HEIGHT) - THUMBNAIL_OVERSCAN)
+        last = min(self.doc.page_count, int(bottom // THUMBNAIL_ROW_HEIGHT) + THUMBNAIL_OVERSCAN + 1)
+        visible = set(range(first, last))
+        if self._thumb_drag is not None:
+            visible.add(self._thumb_drag["source"])
         return visible
 
     def render_visible_thumbnails(self) -> None:
         self.thumbnail_job = None
-        if self.doc is None:
+        if not self._thumbnails_active():
             return
         visible = self.visible_thumbnail_indices()
+        self._sync_thumbnail_slots(visible)
         pending = [
             page_index
             for page_index in sorted(visible)
@@ -1879,7 +2001,7 @@ class PDFWorkbench:
         self.thumbnail_cache.move_to_end(cache_key)
         thumb = slot.get("thumb")
         if isinstance(thumb, (tk.Label, tk.Button)):
-            thumb.configure(image=photo, text="", width=photo.width(), height=photo.height())
+            thumb.configure(image=photo, text="")
         slot["photo"] = photo
 
     def trim_thumbnail_cache(self, keep: set[int]) -> None:
@@ -1898,10 +2020,18 @@ class PDFWorkbench:
             if slot is not None and page_index not in keep:
                 thumb = slot.get("thumb")
                 if isinstance(thumb, (tk.Label, tk.Button)):
-                    thumb.configure(image="", text="...", width=16, height=8)
+                    thumb.configure(image="", text="...")
                 slot.pop("photo", None)
 
-    def update_thumbnail_selection(self) -> None:
+    def update_thumbnail_selection(self, reveal: bool = False) -> None:
+        if reveal and self.doc is not None and self._thumb_drag is None:
+            top = self.thumb_canvas.canvasy(0)
+            height = max(1, self.thumb_canvas.winfo_height())
+            row_top = self.current_page * THUMBNAIL_ROW_HEIGHT
+            row_bottom = row_top + THUMBNAIL_ROW_HEIGHT
+            if row_top < top or row_bottom > top + height:
+                target = row_top if row_top < top else max(0, row_bottom - height)
+                self.thumb_canvas.yview_moveto(target / max(1, self.doc.page_count * THUMBNAIL_ROW_HEIGHT))
         for page_index, slot in self.thumbnail_slots.items():
             thumb = slot.get("thumb")
             if isinstance(thumb, (tk.Label, tk.Button)):
@@ -1918,20 +2048,8 @@ class PDFWorkbench:
         if not self._thumb_drag["dragging"] and abs(event.y_root - self._thumb_drag["y"]) <= 14:
             return
         self._thumb_drag["dragging"] = True
-        best_index = None
-        best_distance = None
-        for page_index, slot in self.thumbnail_slots.items():
-            frame = slot.get("frame")
-            if not isinstance(frame, tk.Frame):
-                continue
-            midpoint = frame.winfo_rooty() + (frame.winfo_height() / 2)
-            distance = abs(event.y_root - midpoint)
-            if best_distance is None or distance < best_distance:
-                best_distance = distance
-                best_index = page_index
-        if best_index is None:
-            return
-        target = max(0, min(self.doc.page_count - 1, best_index))
+        canvas_y = self.thumb_canvas.canvasy(event.y_root - self.thumb_canvas.winfo_rooty())
+        target = max(0, min(self.doc.page_count - 1, int(canvas_y // THUMBNAIL_ROW_HEIGHT)))
         self._thumb_drag["target"] = target
         for page_index, slot in self.thumbnail_slots.items():
             frame = slot.get("frame")
@@ -2017,13 +2135,16 @@ class PDFWorkbench:
         if not self._require_doc():
             return
         self.current_page = max(0, min(page_index, self.doc.page_count - 1))
-        self.render_page()
-        if self.view_mode.get() == "continuous" and self._cont_offsets:
+        if self.view_mode.get() == "continuous":
+            self._prepare_continuous_view()
             target = max(0.0, self._cont_offsets[self.current_page] - 10)
             self.canvas.yview_moveto(target / self._cont_total_height)
+            self._cont_navigation = (self.canvas.canvasy(0), self.current_page)
+            self.render_page()
         else:
+            self.render_page()
             self.canvas.yview_moveto(0.0)
-        self.update_thumbnail_selection()
+        self.update_thumbnail_selection(reveal=True)
 
     def go_to_page_from_entry(self, _event=None) -> None:
         if not self._require_doc():
@@ -2078,11 +2199,13 @@ class PDFWorkbench:
             anchor_canvas_y = self.canvas.canvasy(anchor_y)
             page_index = self._continuous_page_at(anchor_canvas_y)
             page_y = (anchor_canvas_y - self._cont_offsets[page_index]) / old_zoom
+            self._cont_navigation = None
             self.zoom = new_zoom
-            self.render_page()
+            self._prepare_continuous_view()
             if page_index < len(self._cont_offsets):
                 top = self._cont_offsets[page_index] + page_y * new_zoom - anchor_y
                 self.canvas.yview_moveto(max(0.0, top) / self._cont_total_height)
+            self.render_page()
             return
         page_x = (self.canvas.canvasx(anchor_x) - self.page_origin[0]) / old_zoom
         page_y = (self.canvas.canvasy(anchor_y) - self.page_origin[1]) / old_zoom
@@ -2203,8 +2326,7 @@ class PDFWorkbench:
             self.set_status(f"No matches for '{query}'.")
             return
         self.active_hit = (self.active_hit + step) % len(self.search_hits)
-        self.current_page = self.search_hits[self.active_hit][0]
-        self.render_page()
+        self.go_to_page(self.search_hits[self.active_hit][0])
         self.scroll_to_active_hit()
         self.update_thumbnail_selection()
         self.set_status(f"Match {self.active_hit + 1} of {len(self.search_hits)}.")
@@ -2326,8 +2448,7 @@ class PDFWorkbench:
         if idx >= len(self.search_hits):
             return
         self.active_hit = idx
-        self.current_page = self.search_hits[idx][0]
-        self.render_page()
+        self.go_to_page(self.search_hits[idx][0])
         self.scroll_to_active_hit()
         self.update_thumbnail_selection()
         self.set_status(f"Match {idx + 1} of {len(self.search_hits)}.")
@@ -3876,7 +3997,12 @@ class ScanCleanupDialog:
 
 def main() -> int:
     if "--self-test" in sys.argv:
-        return run_self_test()
+        try:
+            return run_self_test()
+        except Exception:
+            if sys.stderr is not None:
+                traceback.print_exc()
+            return 1
     root = tk.Tk()
     app = PDFWorkbench(root)
     try:
@@ -3904,6 +4030,7 @@ def run_self_test() -> int:
         except ValueError:
             pass
 
+    previous_settings_dir = os.environ.get("PDF_WORKBENCH_SETTINGS_DIR")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         os.environ["PDF_WORKBENCH_SETTINGS_DIR"] = tmp
         try:
@@ -3913,7 +4040,10 @@ def run_self_test() -> int:
             assert stored["recent_files"] == ["x.pdf"]
             assert stored["geometry"] == "1000x700+10+10"
         finally:
-            os.environ.pop("PDF_WORKBENCH_SETTINGS_DIR", None)
+            if previous_settings_dir is None:
+                os.environ.pop("PDF_WORKBENCH_SETTINGS_DIR", None)
+            else:
+                os.environ["PDF_WORKBENCH_SETTINGS_DIR"] = previous_settings_dir
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         source = os.path.join(tmp, "source.pdf")
@@ -3957,8 +4087,63 @@ def run_self_test() -> int:
         assert "replaced text" in reopened[0].get_text("text")
         assert "secret" not in reopened[0].get_text("text")
         reopened.close()
+    run_reader_self_test()
     print("PDF Workbench self-test passed")
     return 0
+
+
+def run_reader_self_test() -> None:
+    """Exercise the native rendering path in both source and packaged builds."""
+    def fail_dialog(title, message, **_kwargs):
+        raise AssertionError(f"{title}: {message}")
+
+    previous_settings_dir = os.environ.get("PDF_WORKBENCH_SETTINGS_DIR")
+    previous_showerror = messagebox.showerror
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["PDF_WORKBENCH_SETTINGS_DIR"] = tmp
+        root = tk.Tk()
+        root.attributes("-alpha", 0.0)
+        app = PDFWorkbench(root)
+        messagebox.showerror = fail_dialog
+        errors = []
+        root.report_callback_exception = lambda *args: errors.append(args)
+        try:
+            root.update()
+            path = os.path.join(tmp, "reader.pdf")
+            with fitz.open() as doc:
+                for index in range(6):
+                    page = doc.new_page(width=400, height=600)
+                    page.insert_text((40, 60), f"Reader test {index + 1}")
+                doc.save(path)
+            app.open_path(path)
+            for mode in ("single", "spread", "continuous"):
+                app.view_mode.set(mode)
+                app.go_to_page(4)
+                assert 4 in app.displayed_pages, app.status_text.get()
+                images = [i for i in app.canvas.find_all() if app.canvas.type(i) == "image"]
+                assert images and len(images) == len(app.displayed_pages)
+                assert app.page_count_label.cget("text") == "/ 6"
+                for item in images:
+                    name = app.canvas.itemcget(item, "image")
+                    assert int(root.tk.call("image", "width", name)) > 0
+            app.render_visible_thumbnails()
+            assert app.thumbnail_slots
+            assert all("photo" in slot for slot in app.thumbnail_slots.values())
+            app.doc[4].insert_text((40, 100), "Saved in packaged reader")
+            app.mark_dirty()
+            assert app.save_file()
+            with fitz.open(path) as saved:
+                assert "Saved in packaged reader" in saved[4].get_text()
+            root.update()
+            assert not errors, errors
+        finally:
+            app.dirty = False
+            app.close()
+            messagebox.showerror = previous_showerror
+            if previous_settings_dir is None:
+                os.environ.pop("PDF_WORKBENCH_SETTINGS_DIR", None)
+            else:
+                os.environ["PDF_WORKBENCH_SETTINGS_DIR"] = previous_settings_dir
 
 
 if __name__ == "__main__":

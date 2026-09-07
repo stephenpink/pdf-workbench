@@ -20,13 +20,16 @@ python .\pdf_workbench.py "C:\path\to\file.pdf"
 
 ### Reading
 - Single-page, continuous-scroll, or two-page book/spread view. In spread view, PDF page 1 appears on the right opposite a blank page.
-- Zoom anchored at the mouse pointer, fit-width, fit-page, actual size, lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
+- Zoom anchored at the mouse pointer, fit-width, fit-page, actual size, virtualized lazy thumbnails, cached page rendering, collapsible side panels, and keyboard navigation.
+- Only visible thumbnail rows plus a small buffer are created, even for thousand-page documents. Thumbnails are separate images up to 120 x 160 pixels, with no background thumbnail rendering while their panel is hidden.
+- Page-image caching is limited to 12 entries and 96 MiB of cached pixels; adjacent-page prefetch skips oversized renders. Displayed pages and PDF processing buffers use additional memory.
+- A compact two-row toolbar keeps search and view controls accessible in smaller windows. The tools panel scrolls when needed.
 - In single/spread view, scrolling past the bottom or top edge of a page flips to the next or previous page; continuous view scrolls the whole document naturally.
 - Clickable links: internal links jump to their page, web links open in your browser after confirmation; the cursor and status bar show link targets on hover.
 - Night mode: inverted page rendering for low-light reading.
 - Outline tab beside the Pages thumbnails: the PDF's bookmarks as a clickable tree.
 - Search text, jump between matches (the view scrolls to the active match), and a Search tab listing every match with context — click a result to jump to it.
-- Open password-protected PDFs, with a recent-files menu and per-document memory of your last page, zoom, and view mode.
+- Open password-protected PDFs, with a recent-files menu and per-document memory of your last page, zoom, view mode, and scroll position, including continuous reading.
 
 ### Editing and annotation
 - Undo/Redo for document changes (annotations, edits, redactions, page operations, form fills).
@@ -49,7 +52,8 @@ python .\pdf_workbench.py "C:\path\to\file.pdf"
 - Combine several PDFs into a new file; split a PDF every N pages or at top-level bookmarks.
 - Document Properties editor (title, author, subject, keywords).
 - Right-click the page for common page and view actions.
-- Save in place or save as a new PDF. Window size, panel layout, night mode, and annotation color are remembered between sessions (settings live in `%APPDATA%\PDF Workbench`).
+- Save in place or save as a new PDF using a verified temporary file and atomic replacement. If saving fails, the original file is unchanged and your edits remain open for retrying. Password protection is retained through saving and undo/redo.
+- Window size, panel layout, night mode, and annotation color are remembered between sessions (settings live in `%APPDATA%\PDF Workbench`).
 
 ## Shortcuts
 
@@ -77,3 +81,13 @@ Redactions are not permanent until you click `Apply Redactions` and then save th
 This first version deliberately does not try to edit arbitrary existing PDF body text like a word processor. It focuses on the Acrobat-style operations that are reliable in PDFs: reading, searching, annotation, redaction, and page organization.
 
 The WYSIWYG text editor replaces the selected visible text block by removing the original block and writing the new text back in the same area. It is best for small corrections, labels, dates, names, and short paragraph changes. Complex PDFs with custom fonts, layered graphics, or tight layouts may need manual review after saving.
+
+## Verification
+
+```powershell
+python -m unittest discover -s tests -v
+python tests/smoke_test.py
+python pdf_workbench.py --self-test
+```
+
+The regression suite exercises real Tk canvas images, thousand-page thumbnail virtualization, navigation, book spreads, continuous-view resume, cache limits, password protection, and simulated save failures. Tests isolate settings and use generated PDFs. The packaged executable also accepts `--self-test`, including native rendering and save checks (exit code 0 means success).
